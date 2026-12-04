@@ -1,4 +1,4 @@
-name: PikPak / Direct Link → HuggingFace Transfer (Web Login)
+name: PikPak / Direct Link → HuggingFace Transfer (Auto-Batch)
 
 on:
   workflow_dispatch:
@@ -38,7 +38,7 @@ on:
           - "false"
 
       delete_after_download:
-        description: "Move successfully downloaded files to PikPak trash?  ▸ PAT only; before HF upload"
+        description: "Move uploaded files to PikPak trash?  ▸ PAT only; after each HF batch upload"
         required: false
         default: "false"
         type: choice
@@ -117,6 +117,7 @@ jobs:
       # Windows Python defaults to cp1252 and crashes on non-ASCII filenames
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
+      HF_HUB_ENABLE_HF_TRANSFER: "1"
     defaults:
       run:
         shell: bash
@@ -265,7 +266,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install "pikpakapi==0.1.11" huggingface_hub
+          pip install "pikpakapi==0.1.11" huggingface_hub hf_transfer
           choco install aria2 wget -y --no-progress
 
       # PHASE 1-A: PikPak - collect download links
@@ -510,7 +511,6 @@ jobs:
               entries = []
 
               async def list_folder(folder_id):
-                  # FIX: file_list is paginated (default 100 items/page); follow next_page_token
                   items, token = [], None
                   while True:
                       result = await client.file_list(
@@ -627,7 +627,6 @@ jobs:
                   custom = parts[1].strip().replace("\\", "/")
                   name = safe_name(os.path.basename(custom))
                   subdir = os.path.dirname(custom)
-                  # FIX: drop "." / ".." components so a custom path cannot escape SAVE_DIR
                   save_path = (os.path.join(SAVE_DIR, *[safe_name(p) for p in subdir.split("/")
                                                         if p and p not in (".", "..")])
                                if subdir else SAVE_DIR)
@@ -779,7 +778,10 @@ jobs:
                                                    if p and p not in (".", "..")])
                            if subdir else SAVE_DIR)
 
-              entries.append({"save_path": save_path, "name": name, "url": direct})
+              entry = {"save_path": save_path, "name": name, "url": direct}
+              if isinstance(size, (int, float)) and size > 0:
+                  entry["source_size"] = int(size)
+              entries.append(entry)
               display = os.path.relpath(os.path.join(save_path, name), SAVE_DIR)
               human = f"{size / 1048576:.1f} MB" if isinstance(size, (int, float)) and size else "size unknown"
               print(f"[{len(entries):>3}] {display}  ({human}, code {code})")
@@ -819,7 +821,7 @@ jobs:
                           *(f"LPT{i}" for i in range(1, 10))}
 
           def safe_name(name: str) -> str:
-              clean = re.sub(r'[\/\\:\*\?"<>\|\x00-\x1f]', "_", (name or "").strip())
+              clean = re.sub(r'[\/\\:\*?"<>\|\x00-\x1f]', "_", (name or "").strip())
               clean = clean.rstrip(" .") or "file"
               if clean.split(".")[0].strip().upper() in WIN_RESERVED:
                   clean = "_" + clean
@@ -920,53 +922,96 @@ jobs:
           PYEOF
           python "$RUNNER_TEMP/parse_pikpak_json.py"
 
-      # PHASE 1-C: Show manifest
-      - name: Show manifest
+      # PHASE 1-C: Show manifest & initial disk space
+      - name: Show manifest & disk space
         run: |
           cat << 'EOF' > "$RUNNER_TEMP/show_manifest.py"
-          import json, os
+          import json, os, shutil
+
           RUNNER_TEMP = os.environ.get("RUNNER_TEMP", ".")
           manifest_path = os.path.join(RUNNER_TEMP, "meta", "manifest.json")
           base_storage = os.path.join(RUNNER_TEMP, "pikpak")
 
+          def fmt_bytes(b):
+              if b is None:
+                  return "unknown"
+              for unit in ("B", "KB", "MB", "GB", "TB"):
+                  if b < 1024 or unit == "TB":
+                      return f"{b:.2f} {unit}"
+                  b /= 1024
+
+          usage = shutil.disk_usage(base_storage)
+          print(f"Runner Storage Path : {base_storage}")
+          print(f"Initial Disk Free   : {fmt_bytes(usage.free)} / {fmt_bytes(usage.total)}\n")
+
           with open(manifest_path, encoding="utf-8") as f:
               entries = json.load(f)
-          print(f"{'#':>4}  {'HF path':<45}")
+
+          print(f"{'#':>4}  {'Size':>10}  {'HF path'}")
           print("-" * 75)
+          known_total = 0
+          unknown_cnt = 0
           for i, e in enumerate(entries, 1):
               rel = os.path.relpath(os.path.join(e["save_path"], e["name"]), base_storage)
-              print(f"{i:>4}  {rel:<45}")
-          print(f"\nTotal: {len(entries)} file(s) queued.")
+              sz = e.get("source_size")
+              try:
+                  sz = int(sz) if sz is not None else None
+              except (TypeError, ValueError):
+                  sz = None
+              if sz is not None and sz > 0:
+                  known_total += sz
+              else:
+                  unknown_cnt += 1
+              print(f"{i:>4}  {fmt_bytes(sz):>10}  {rel}")
+
+          print(f"\nTotal queued : {len(entries)} file(s) | Known size: {fmt_bytes(known_total)}"
+                + (f" (+ {unknown_cnt} unknown size)" if unknown_cnt else ""))
           EOF
           python "$RUNNER_TEMP/show_manifest.py"
 
-      # PHASE 2: Download all files
-      - name: Download files
-        id: download_files
+      # PHASE 2 & 3 COMBINED: Auto-sized Download → Upload → Local Cleanup loop
+      - name: Transfer to HuggingFace (Auto Free-Space Batching)
         env:
-          SOURCE_TYPE: ${{ github.event.inputs.source_type }}
-          DOWNLOADER:  ${{ github.event.inputs.downloader }}
+          SOURCE_TYPE:           ${{ github.event.inputs.source_type }}
+          DOWNLOADER:            ${{ github.event.inputs.downloader }}
+          HF_TOKEN:              ${{ github.event.inputs.hf_token }}
+          REPO_ID:               ${{ github.event.inputs.repo_id }}
+          REPO_TYPE:             ${{ github.event.inputs.repo_type }}
+          PIKPAK_PAT:            ${{ github.event.inputs.pikpak_pat }}
+          DELETE_AFTER_DOWNLOAD: ${{ github.event.inputs.delete_after_download }}
         run: |
-          cat << 'EOF' > "$RUNNER_TEMP/download_files.py"
-          import os, json, subprocess, shutil, sys, hashlib, re
+          cat << 'EOF' > "$RUNNER_TEMP/transfer_batches.py"
+          import asyncio, hashlib, json, os, re, shutil, subprocess, sys, time, urllib.request
+          from huggingface_hub import HfApi
+
+          GIB = 1024 ** 3
+          MIB = 1024 ** 2
 
           RUNNER_TEMP = os.environ.get("RUNNER_TEMP", ".")
+          STORAGE_DIR = os.path.join(RUNNER_TEMP, "pikpak")
           MANIFEST = os.path.join(RUNNER_TEMP, "meta", "manifest.json")
-          RECEIPTS = os.path.join(RUNNER_TEMP, "meta", "downloaded.json")
+
           SOURCE_TYPE = os.environ.get("SOURCE_TYPE", "pikpak")
           DL_CHOICE = os.environ.get("DOWNLOADER", "auto").lower()
+          HF_TOKEN = os.environ["HF_TOKEN"]
+          REPO_ID = os.environ["REPO_ID"]
+          REPO_TYPE = os.environ["REPO_TYPE"]
+          PIKPAK_PAT = os.environ.get("PIKPAK_PAT", "").strip()
+          DO_DELETE_AFTER_DOWNLOAD = (
+              SOURCE_TYPE == "pikpak"
+              and os.environ.get("DELETE_AFTER_DOWNLOAD", "false").lower() == "true"
+          )
+
           MAX_COMPONENT_BYTES = 200
           WIN_RESERVED = {"CON", "PRN", "AUX", "NUL",
                           *(f"COM{i}" for i in range(1, 10)),
                           *(f"LPT{i}" for i in range(1, 10))}
-          downloaded = []
 
-          def save_receipts():
-              with open(RECEIPTS + ".tmp", "w", encoding="utf-8") as f:
-                  json.dump(downloaded, f)
-              os.replace(RECEIPTS + ".tmp", RECEIPTS)
-
-          save_receipts()
+          def fmt_bytes(b: float) -> str:
+              for unit in ("B", "KB", "MB", "GB", "TB"):
+                  if b < 1024 or unit == "TB":
+                      return f"{b:.2f} {unit}"
+                  b /= 1024
 
           def safe_name(name: str) -> str:
               clean = re.sub(r'[\/\\:\*\?"<>\|\x00-\x1f]', '_', (name or "").strip())
@@ -984,6 +1029,52 @@ jobs:
               base = base.encode("utf-8")[:budget].decode("utf-8", "ignore")
               return f"{base}_{digest}{ext}"
 
+          def probe_remote_size(url: str):
+              headers = {"User-Agent": "Mozilla/5.0"}
+              if SOURCE_TYPE in ("pikpak", "pikpak_json"):
+                  headers["Referer"] = "https://mypikpak.com"
+              try:
+                  req = urllib.request.Request(url, method="HEAD", headers=headers)
+                  with urllib.request.urlopen(req, timeout=10) as resp:
+                      cl = resp.headers.get("Content-Length")
+                      if cl and cl.isdigit():
+                          return int(cl)
+              except Exception:
+                  pass
+              return None
+
+          def clear_storage_dir():
+              if not os.path.isdir(STORAGE_DIR):
+                  os.makedirs(STORAGE_DIR, exist_ok=True)
+                  return
+              for item in os.scandir(STORAGE_DIR):
+                  try:
+                      if item.is_dir(follow_symlinks=False):
+                          shutil.rmtree(item.path, ignore_errors=True)
+                      else:
+                          os.remove(item.path)
+                  except OSError as exc:
+                      print(f"Warning: could not remove {item.path}: {exc}", flush=True)
+
+          # --- Auto-configure disk budget based on current runner free space ---
+          os.makedirs(STORAGE_DIR, exist_ok=True)
+          initial_free = shutil.disk_usage(STORAGE_DIR).free
+
+          # Keep 20% free as safety cushion (clamped between 2 GiB and 5 GiB)
+          SAFETY_RESERVE = min(5 * GIB, max(2 * GIB, int(initial_free * 0.20)))
+          USABLE_SPACE = max(1 * GIB, initial_free - SAFETY_RESERVE)
+          # Batch target = 85% of usable space, capped at 25 GiB to avoid timeout loss
+          BATCH_TARGET = min(25 * GIB, max(1 * GIB, int(USABLE_SPACE * 0.85)))
+
+          print("=" * 60)
+          print("AUTO DISK-BUDGET CONFIGURATION")
+          print(f"  Initial Free Space : {fmt_bytes(initial_free)}")
+          print(f"  Safety Reserve     : {fmt_bytes(SAFETY_RESERVE)}")
+          print(f"  Usable Buffer      : {fmt_bytes(USABLE_SPACE)}")
+          print(f"  Auto Batch Target  : {fmt_bytes(BATCH_TARGET)}")
+          print("=" * 60 + "\n", flush=True)
+
+          # --- Select downloader ---
           if DL_CHOICE == "auto":
               DL_CHOICE = "aria2c" if SOURCE_TYPE in ("pikpak", "pikpak_json") else "wget"
               print(f"Auto-selected downloader: {DL_CHOICE!r} (source: {SOURCE_TYPE})")
@@ -992,8 +1083,7 @@ jobs:
           if not resolved_bin:
               print(f"Downloader '{DL_CHOICE}' not found in PATH.")
               sys.exit(1)
-
-          print(f"Downloader: {resolved_bin}\n")
+          print(f"Downloader: {resolved_bin}\n", flush=True)
 
           def cmd_aria2c(url, save_path, name):
               cmd = [
@@ -1010,7 +1100,6 @@ jobs:
                   "--console-log-level=notice",
                   "--summary-interval=5",
               ]
-              # FIX: only send the PikPak Referer for PikPak downloads
               if SOURCE_TYPE in ("pikpak", "pikpak_json"):
                   cmd.append("--header=Referer: https://mypikpak.com")
               cmd.append(url)
@@ -1046,211 +1135,261 @@ jobs:
               print(f"Unknown downloader: {DL_CHOICE!r}. Choose: aria2c, wget, curl")
               sys.exit(1)
 
-          with open(MANIFEST, encoding="utf-8") as f:
-              entries = json.load(f)
-          total, success, failed = len(entries), 0, []
+          # --- Prepare HuggingFace repo & existing file index (auto-resume) ---
+          api = HfApi(token=HF_TOKEN)
+          api.create_repo(repo_id=REPO_ID, repo_type=REPO_TYPE, exist_ok=True)
+          print(f"HuggingFace repo ready: https://huggingface.co/{REPO_ID}")
 
-          for idx, entry in enumerate(entries, 1):
-              save_path, name, url = entry["save_path"], entry["name"], entry["url"]
-              name = safe_name(name)
-              os.makedirs(save_path, exist_ok=True)
-              print(f"\n[{idx}/{total}] Downloading: {name}")
-              print("Source URL hidden for privacy.")
-              ret = subprocess.run(build_cmd(url, save_path, name)).returncode
-              dest = os.path.join(save_path, name)
+          try:
+              existing_files = set(api.list_repo_files(repo_id=REPO_ID, repo_type=REPO_TYPE))
+              print(f"Existing files in repo (will skip): {len(existing_files)}\n", flush=True)
+          except Exception as exc:
+              print(f"Could not list existing repo files ({exc}); continuing without skip list.\n", flush=True)
+              existing_files = set()
 
-              if ret == 0:
-                  size = os.path.getsize(dest) if os.path.exists(dest) else 0
-                  if not os.path.isfile(dest) or os.path.exists(dest + ".aria2"):
-                      print(f"Failed: {name} (completed output file not found)")
-                      failed.append(name)
-                      continue
-                  expected = entry.get("source_size")
-                  try:
-                      expected = int(expected) if expected is not None else None
-                  except (TypeError, ValueError):
-                      expected = None
-                  if expected is not None and expected > 0 and size != expected:
-                      print(f"Failed: {name} (size mismatch: {size} != {expected} bytes)")
-                      failed.append(name)
-                      continue
-                  downloaded.append({
-                      "pikpak_file_id": entry.get("pikpak_file_id"),
-                      "path": dest, "size": size,
-                  })
-                  save_receipts()
-                  print(f"Done: {name} ({size / 1024 / 1024:.2f} MB)")
-                  success += 1
-              else:
-                  print(f"Failed: {name} (exit {ret})")
-                  failed.append(name)
-                  # FIX: don't leave partial/empty files to be uploaded to HF
-                  for leftover in (dest, dest + ".aria2"):
-                      try:
-                          if os.path.exists(leftover):
-                              os.remove(leftover)
-                      except OSError:
-                          pass
+          # --- PikPak PAT trash helper (runs only after a batch uploads to HF) ---
+          trashed_total, trash_failed_total = 0, 0
+          trashed_ids = set()
 
-          print(f"\n{'='*55}")
-          print(f"Downloader : {DL_CHOICE}")
-          print(f"Success    : {success}/{total}")
-          if failed:
-              print(f"Failed     : {len(failed)}")
-              for name in failed:
-                  print(f"  - {name}")
-              sys.exit(1)
-          EOF
-          python "$RUNNER_TEMP/download_files.py"
-
-      # PHASE 2.5: Trash successfully downloaded files (PAT only)
-      - name: "[PikPak PAT] Trash successfully downloaded files"
-        if: ${{ !cancelled() && github.event.inputs.source_type == 'pikpak' && github.event.inputs.delete_after_download == 'true' && (steps.download_files.outcome == 'success' || steps.download_files.outcome == 'failure') }}
-        env:
-          PIKPAK_PAT: ${{ github.event.inputs.pikpak_pat }}
-        run: |
-          cat << 'EOF' > "$RUNNER_TEMP/delete_downloaded.py"
-          import asyncio, json, os, sys
-          from collections import Counter
-
-          RUNNER_TEMP = os.environ.get("RUNNER_TEMP", ".")
-          sys.path.insert(0, RUNNER_TEMP)
-          from collect_links import PikPakWebClient
-
-          async def main():
-              pat = os.environ.get("PIKPAK_PAT", "").strip()
-              if not pat:
+          async def trash_pikpak_batch(batch_items):
+              global trashed_total, trash_failed_total
+              if not PIKPAK_PAT:
                   print("Deletion refused: PAT is required.")
-                  return 1
-              receipts_path = os.path.join(RUNNER_TEMP, "meta", "downloaded.json")
-              manifest_path = os.path.join(RUNNER_TEMP, "meta", "manifest.json")
-              if not os.path.isfile(receipts_path):
-                  print("No successful-download receipts; nothing will be deleted.")
-                  return 0
-              with open(receipts_path, encoding="utf-8") as f:
-                  receipts = json.load(f)
-              with open(manifest_path, encoding="utf-8") as f:
-                  manifest = json.load(f)
-              paths = Counter(os.path.join(e["save_path"], e["name"]) for e in manifest)
+                  trash_failed_total += len(batch_items)
+                  return
+              sys.path.insert(0, RUNNER_TEMP)
+              from collect_links import PikPakWebClient
+
               client = PikPakWebClient(
                   username="__pikpak_pat__", password="__pikpak_pat__",
                   request_max_retries=2, httpx_client_args={"timeout": 30},
               )
-              client.access_token = pat
+              client.access_token = PIKPAK_PAT
 
               async def no_refresh():
                   raise RuntimeError("PAT rejected or expired; supply a valid PAT")
               client.refresh_access_token = no_refresh
-              trashed, skipped, failed = 0, 0, 0
-              seen = set()
-              storage_root = os.path.join(RUNNER_TEMP, "pikpak")
 
               try:
-                  for receipt in receipts:
-                      file_id, path = receipt.get("pikpak_file_id"), receipt["path"]
-                      name = os.path.relpath(path, storage_root)
-                      if not file_id or file_id in seen:
-                          skipped += 1
+                  for item in batch_items:
+                      fid = item.get("pikpak_file_id")
+                      if not fid or fid in trashed_ids:
                           continue
-                      if (paths[path] != 1 or not os.path.isfile(path)
-                              or os.path.exists(path + ".aria2")
-                              or os.path.getsize(path) != receipt["size"]):
-                          print(f"Kept in PikPak: {name} (missing, changed, or ambiguous local output)")
-                          skipped += 1
-                          continue
-                      seen.add(file_id)
                       try:
-                          await client.delete_to_trash([file_id])
-                          trashed += 1
-                          print(f"Moved to PikPak trash: {name}")
+                          await client.delete_to_trash([fid])
+                          trashed_ids.add(fid)
+                          trashed_total += 1
+                          print(f"  Moved to PikPak trash: {item['hf_rel']}", flush=True)
                       except Exception as exc:
-                          failed += 1
-                          message = str(exc).lower()
-                          reason = ("PAT rejected/expired or missing delete permission"
-                                    if any(s in message for s in ("401", "403", "unauthor", "forbidden", "pat rejected", "scope", "permission"))
-                                    else "verification required" if any(s in message for s in ("captcha", "review"))
-                                    else "network timeout" if "timeout" in message
-                                    else "API request failed")
-                          print(f"Could not trash: {name} ({reason}); local download retained.")
-                  summary = f"PikPak deletion: {trashed} trashed, {skipped} skipped, {failed} failed."
-                  print(summary)
-                  print("Folders are retained. Deletion happens before HuggingFace upload.")
-                  if os.environ.get("GITHUB_STEP_SUMMARY"):
-                      with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
-                          f.write("\n## PAT delete-after-download\n\n" + summary + "\n")
-                          f.write("Folders retained; failed downloads not deleted. Deletion precedes HF upload.\n")
+                          trash_failed_total += 1
+                          print(f"  Could not trash {item['hf_rel']}: {exc}", flush=True)
               finally:
                   await client.httpx_client.aclose()
 
-              with open(os.path.join(RUNNER_TEMP, "meta", "deletion_failed"), "w", encoding="utf-8") as f:
-                  f.write(str(failed))
-              return 0
+          # --- Batch state & flush routine ---
+          batch_num = 0
+          batch_bytes = 0
+          batch_items = []
+          batch_paths = set()
+          uploaded_total = 0
+          uploaded_bytes_total = 0
+          skipped_existing = 0
+          failed = []
 
-          if __name__ == "__main__":
-              sys.exit(asyncio.run(main()))
-          EOF
-          python "$RUNNER_TEMP/delete_downloaded.py"
+          def flush_batch(reason: str):
+              global batch_num, batch_bytes, batch_items, batch_paths
+              global uploaded_total, uploaded_bytes_total
 
-      # FIX: run even when some downloads failed, so files already trashed on
-      # PikPak (or successfully downloaded) are still uploaded to HuggingFace.
-      - name: List downloaded files
-        if: ${{ !cancelled() && steps.download_files.outcome != 'skipped' }}
-        run: |
-          cat << 'EOF' > "$RUNNER_TEMP/list_files.py"
-          import os
-          storage = os.path.join(os.environ.get("RUNNER_TEMP", "."), "pikpak")
-          for root, dirs, files in os.walk(storage):
-              for file in files:
-                  full_path = os.path.join(root, file)
-                  size_mb = os.path.getsize(full_path) / (1024 * 1024)
-                  rel = os.path.relpath(full_path, storage)
-                  print(f"{size_mb:>8.2f} MB  {rel}")
-          EOF
-          python "$RUNNER_TEMP/list_files.py"
+              if not batch_items:
+                  return
 
-      # PHASE 3: Upload to HuggingFace
-      - name: Upload to HuggingFace
-        if: ${{ !cancelled() && steps.download_files.outcome != 'skipped' }}
-        env:
-          HF_TOKEN:  ${{ github.event.inputs.hf_token }}
-          REPO_ID:   ${{ github.event.inputs.repo_id }}
-          REPO_TYPE: ${{ github.event.inputs.repo_type }}
-        run: |
-          cat << 'EOF' > "$RUNNER_TEMP/hf_upload.py"
-          import os, sys
-          from huggingface_hub import HfApi
+              batch_num += 1
+              print(f"\n{'=' * 60}")
+              print(f"[Batch #{batch_num}] Uploading {len(batch_items)} file(s) "
+                    f"({fmt_bytes(batch_bytes)}) — trigger: {reason}")
+              print(f"{'=' * 60}", flush=True)
 
-          TOKEN = os.environ["HF_TOKEN"]
-          REPO_ID = os.environ["REPO_ID"]
-          REPO_TYPE = os.environ["REPO_TYPE"]
-          RUNNER_TEMP = os.environ.get("RUNNER_TEMP", ".")
-          STORAGE_DIR = os.path.join(RUNNER_TEMP, "pikpak")
-          api = HfApi()
+              last_err = None
+              for attempt in range(1, 4):
+                  try:
+                      api.upload_folder(
+                          folder_path=STORAGE_DIR,
+                          repo_id=REPO_ID,
+                          repo_type=REPO_TYPE,
+                          commit_message=f"Upload batch #{batch_num} ({len(batch_items)} file(s), {fmt_bytes(batch_bytes)})",
+                      )
+                      last_err = None
+                      break
+                  except Exception as exc:
+                      last_err = exc
+                      wait = attempt * 15
+                      print(f"Upload attempt {attempt}/3 failed: {exc}. Retrying in {wait}s...", flush=True)
+                      time.sleep(wait)
 
-          has_files = any(files for _, _, files in os.walk(STORAGE_DIR))
-          if not has_files:
-              print("No downloaded files to upload.")
+              if last_err is not None:
+                  print(f"Batch #{batch_num} upload failed permanently: {last_err}")
+                  sys.exit(1)
+
+              print(f"[Batch #{batch_num}] Upload complete!", flush=True)
+
+              for item in batch_items:
+                  existing_files.add(item["hf_rel"])
+              uploaded_total += len(batch_items)
+              uploaded_bytes_total += batch_bytes
+
+              # Optional PAT trash AFTER confirmed HF upload
+              if DO_DELETE_AFTER_DOWNLOAD:
+                  asyncio.run(trash_pikpak_batch(batch_items))
+
+              # Free local disk space immediately
+              clear_storage_dir()
+              batch_bytes = 0
+              batch_items = []
+              batch_paths = set()
+
+              free_after = shutil.disk_usage(STORAGE_DIR).free
+              print(f"[Batch #{batch_num}] Local temp cleared. Free disk now: {fmt_bytes(free_after)}\n", flush=True)
+
+          # --- Main download + auto-batch loop ---
+          with open(MANIFEST, encoding="utf-8") as f:
+              entries = json.load(f)
+
+          total = len(entries)
+          if total == 0:
+              print("Manifest is empty. Nothing to transfer.")
               sys.exit(0)
 
-          api.create_repo(repo_id=REPO_ID, repo_type=REPO_TYPE, token=TOKEN, exist_ok=True)
-          print(f"Repo ready: {REPO_ID}")
+          for idx, entry in enumerate(entries, 1):
+              save_path = entry["save_path"]
+              name = safe_name(entry["name"])
+              url = entry["url"]
+              dest = os.path.join(save_path, name)
+              hf_rel = os.path.relpath(dest, STORAGE_DIR).replace("\\", "/")
 
-          print(f"Uploading to https://huggingface.co/{REPO_ID}")
-          api.upload_folder(
-              folder_path=STORAGE_DIR,
-              repo_id=REPO_ID,
-              repo_type=REPO_TYPE,
-              token=TOKEN,
-          )
-          print("Upload complete!")
+              if hf_rel in existing_files:
+                  skipped_existing += 1
+                  print(f"[{idx}/{total}] Skipped (already on HF): {hf_rel}", flush=True)
+                  continue
+
+              # Prevent overwriting an un-uploaded file with the same path in the current batch
+              if dest in batch_paths:
+                  flush_batch("duplicate path collision in active batch")
+
+              # Determine file size for disk budgeting
+              raw_expected = entry.get("source_size")
+              try:
+                  strict_expected = int(raw_expected) if raw_expected is not None and int(raw_expected) > 0 else None
+              except (TypeError, ValueError):
+                  strict_expected = None
+
+              est_size = strict_expected if strict_expected is not None else probe_remote_size(url)
+              free_now = shutil.disk_usage(STORAGE_DIR).free
+
+              # PRE-CHECK: flush current batch before downloading if next file won't fit safely
+              if batch_items:
+                  if est_size is not None:
+                      if (batch_bytes + est_size > BATCH_TARGET) or (free_now - est_size < SAFETY_RESERVE):
+                          flush_batch(f"pre-check before {name} ({fmt_bytes(est_size)})")
+                  else:
+                      # Size unknown: flush early if we're within 2 GiB of safety reserve
+                      if free_now < SAFETY_RESERVE + (2 * GIB):
+                          flush_batch(f"low free space ({fmt_bytes(free_now)}) before unknown-size file")
+
+              # Re-check free space after possible flush; guard against single file > total free disk
+              free_now = shutil.disk_usage(STORAGE_DIR).free
+              if est_size is not None and est_size > (free_now - 512 * MIB):
+                  print(f"[{idx}/{total}] SKIPPED (too large for runner disk): {name} "
+                        f"needs {fmt_bytes(est_size)}, only {fmt_bytes(free_now)} free", flush=True)
+                  failed.append(f"{name} (exceeds runner free disk: {fmt_bytes(est_size)} > {fmt_bytes(free_now)})")
+                  continue
+
+              os.makedirs(save_path, exist_ok=True)
+              size_label = fmt_bytes(est_size) if est_size is not None else "unknown size"
+              print(f"\n[{idx}/{total}] Downloading: {hf_rel} ({size_label}) | Free: {fmt_bytes(free_now)}", flush=True)
+              print("Source URL hidden for privacy.", flush=True)
+
+              ret = subprocess.run(build_cmd(url, save_path, name)).returncode
+
+              if ret == 0:
+                  size = os.path.getsize(dest) if os.path.exists(dest) else 0
+                  if not os.path.isfile(dest) or os.path.exists(dest + ".aria2"):
+                      print(f"Failed: {name} (completed output file not found)", flush=True)
+                      failed.append(name)
+                      for leftover in (dest, dest + ".aria2"):
+                          if os.path.exists(leftover):
+                              try:
+                                  os.remove(leftover)
+                              except OSError:
+                                  pass
+                      continue
+
+                  if strict_expected is not None and size != strict_expected:
+                      print(f"Failed: {name} (size mismatch: {size} != {strict_expected} bytes)", flush=True)
+                      failed.append(name)
+                      try:
+                          os.remove(dest)
+                      except OSError:
+                          pass
+                      continue
+
+                  batch_bytes += size
+                  batch_items.append({
+                      "hf_rel": hf_rel,
+                      "path": dest,
+                      "size": size,
+                      "pikpak_file_id": entry.get("pikpak_file_id"),
+                  })
+                  batch_paths.add(dest)
+
+                  free_post = shutil.disk_usage(STORAGE_DIR).free
+                  print(f"Done: {name} ({fmt_bytes(size)}) | Batch: {fmt_bytes(batch_bytes)}/{fmt_bytes(BATCH_TARGET)} "
+                        f"| Free: {fmt_bytes(free_post)}", flush=True)
+
+                  # POST-CHECK: flush if batch target reached or free disk dipped into safety reserve
+                  if batch_bytes >= BATCH_TARGET or free_post <= SAFETY_RESERVE:
+                      reason = "batch target reached" if batch_bytes >= BATCH_TARGET else "safety reserve reached"
+                      flush_batch(reason)
+              else:
+                  print(f"Failed: {name} (exit {ret})", flush=True)
+                  failed.append(name)
+                  for leftover in (dest, dest + ".aria2"):
+                      if os.path.exists(leftover):
+                          try:
+                              os.remove(leftover)
+                          except OSError:
+                              pass
+
+          # Final flush for remaining files
+          if batch_items:
+              flush_batch("final batch")
+
+          # --- Summary ---
+          print(f"\n{'=' * 60}")
+          print(f"Downloader       : {DL_CHOICE}")
+          print(f"Batches Uploaded : {batch_num}")
+          print(f"Uploaded Files   : {uploaded_total} ({fmt_bytes(uploaded_bytes_total)})")
+          print(f"Skipped (on HF)  : {skipped_existing}")
+          print(f"Failed Files     : {len(failed)}")
+          if DO_DELETE_AFTER_DOWNLOAD:
+              print(f"PikPak Trashed   : {trashed_total} (failed: {trash_failed_total})")
+          if failed:
+              for fitem in failed:
+                  print(f"  - {fitem}")
+          print("=" * 60, flush=True)
+
+          summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_file:
+              with open(summary_file, "a", encoding="utf-8") as sf:
+                  sf.write("## Transfer Summary (Auto-Batch)\n\n")
+                  sf.write(f"- **Initial Free Space:** {fmt_bytes(initial_free)} (Batch target: {fmt_bytes(BATCH_TARGET)})\n")
+                  sf.write(f"- **Batches Uploaded:** {batch_num}\n")
+                  sf.write(f"- **Uploaded:** {uploaded_total} file(s) ({fmt_bytes(uploaded_bytes_total)})\n")
+                  sf.write(f"- **Skipped (already on HF):** {skipped_existing}\n")
+                  sf.write(f"- **Failed:** {len(failed)}\n")
+                  if DO_DELETE_AFTER_DOWNLOAD:
+                      sf.write(f"- **PikPak Trashed:** {trashed_total} (failed: {trash_failed_total})\n")
+
+          if failed or trash_failed_total > 0:
+              sys.exit(1)
           EOF
-          python "$RUNNER_TEMP/hf_upload.py"
-
-      - name: Report PAT deletion failures
-        if: ${{ !cancelled() && github.event.inputs.source_type == 'pikpak' && github.event.inputs.delete_after_download == 'true' }}
-        run: |
-          STATUS_FILE="$RUNNER_TEMP/meta/deletion_failed"
-          if [ -f "$STATUS_FILE" ] && [ "$(< "$STATUS_FILE")" != "0" ]; then
-            echo "::error::Some PikPak files could not be moved to trash. See the PAT deletion step."
-            exit 1
-          fi
+          python "$RUNNER_TEMP/transfer_batches.py"
