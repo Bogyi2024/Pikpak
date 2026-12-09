@@ -1103,6 +1103,8 @@ jobs:
               ]
               if SOURCE_TYPE in ("pikpak", "pikpak_json"):
                   cmd.append("--header=Referer: https://mypikpak.com")
+              elif SOURCE_TYPE == "uploadao":
+                  cmd.append("--check-certificate=false")
               cmd.append(url)
               return cmd
 
@@ -1116,6 +1118,8 @@ jobs:
               ]
               if SOURCE_TYPE in ("pikpak", "pikpak_json"):
                   cmd.append("--header=Referer: https://mypikpak.com")
+              elif SOURCE_TYPE == "uploadao":
+                  cmd.append("--no-check-certificate")
               cmd.extend(["-O", os.path.join(save_path, name), url])
               return cmd
 
@@ -1127,6 +1131,8 @@ jobs:
               ]
               if SOURCE_TYPE in ("pikpak", "pikpak_json"):
                   cmd.extend(["-H", "Referer: https://mypikpak.com"])
+              elif SOURCE_TYPE == "uploadao":
+                  cmd.append("-k")
               cmd.extend(["-o", os.path.join(save_path, name), url])
               return cmd
 
