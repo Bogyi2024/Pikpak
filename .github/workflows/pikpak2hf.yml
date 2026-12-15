@@ -246,9 +246,11 @@ jobs:
                       if remote in seen_remote:
                           continue
                       seen_remote.add(remote)
+                      is_single = len(entries) == 1 and target != "/" and PurePosixPath(target).name == rel
                       files.append({
                           "rel_path": rel,
                           "remote_path": remote,
+                          "target_root": "" if is_single else target,
                           "size": int(entry.get("Size") or 0),
                       })
               return files
@@ -410,22 +412,50 @@ jobs:
                   await client.httpx_client.aclose()
 
           def download_webdav_batch(batch):
+              by_root = {}
+              singles = []
               for f in batch:
+                  root = f.get("target_root") or ""
+                  if root:
+                      by_root.setdefault(root, []).append(f)
+                  else:
+                      singles.append(f)
+
+              common_flags = [
+                  "--multi-thread-streams=16",
+                  "--multi-thread-cutoff=8M",
+                  "--transfers=4",
+                  "--buffer-size=64M",
+                  "--retries=5",
+                  "--low-level-retries=10",
+                  "--stats=5s",
+                  "-v",
+              ]
+
+              for root, items in by_root.items():
+                  list_file = Path(RUNNER_TEMP) / "meta" / "batch_files.txt"
+                  list_file.write_text("\n".join("/" + it["rel_path"].lstrip("/") for it in items) + "\n", encoding="utf-8")
+                  res = subprocess.run([
+                      "rclone", "copy",
+                      f"pikpak:{root}",
+                      str(BATCH_DIR),
+                      "--files-from-raw", str(list_file),
+                      *common_flags,
+                  ], env=rclone_env)
+                  if res.returncode != 0:
+                      print(f"::warning::rclone copy for {root} exited with {res.returncode}; uploading any downloaded files in this batch.")
+
+              for f in singles:
                   dest_path = BATCH_DIR / f["rel_path"]
                   dest_path.parent.mkdir(parents=True, exist_ok=True)
-                  subprocess.run([
+                  res = subprocess.run([
                       "rclone", "copyto",
                       f"pikpak:{f['remote_path']}",
                       str(dest_path),
-                      "--multi-thread-streams=16",
-                      "--multi-thread-cutoff=8M",
-                      "--transfers=4",
-                      "--buffer-size=64M",
-                      "--retries=5",
-                      "--low-level-retries=10",
-                      "--stats=5s",
-                      "-v",
-                  ], env=rclone_env, check=True)
+                      *common_flags,
+                  ], env=rclone_env)
+                  if res.returncode != 0:
+                      print(f"::warning::rclone copyto failed for {f['remote_path']} (exit {res.returncode}); skipping.")
 
           def upload_batch(batch):
               if REPO_TYPE == "bucket":
