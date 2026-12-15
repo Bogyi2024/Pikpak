@@ -72,6 +72,8 @@ jobs:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
       HF_XET_HIGH_PERFORMANCE: "1"
+      MSYS_NO_PATHCONV: "1"
+      MSYS2_ARG_CONV_EXCL: "*"
     defaults:
       run:
         shell: bash
@@ -203,7 +205,12 @@ jobs:
               url = os.environ.get("WEBDAV_URL", "https://dav.pikpak.ai").strip()
               user = os.environ.get("WEBDAV_USER", "")
               pw = os.environ.get("WEBDAV_PASS", "")
-              raw_targets = os.environ.get("TARGET_PATH", "/").strip() or "/"
+              raw_targets = ""
+              evt_path = os.environ.get("GITHUB_EVENT_PATH", "")
+              if evt_path and os.path.isfile(evt_path):
+                  with open(evt_path, encoding="utf-8") as _ef:
+                      raw_targets = str(json.load(_ef).get("inputs", {}).get("webdav_path") or "")
+              raw_targets = raw_targets.strip() or os.environ.get("TARGET_PATH", "/").strip() or "/"
               targets = [line.strip() for line in raw_targets.splitlines() if line.strip()] or ["/"]
 
               obscured = subprocess.check_output(["rclone", "obscure", pw], text=True).strip()
