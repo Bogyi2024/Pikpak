@@ -1,0 +1,269 @@
+name: PikPak (PAT or WebDAV) ? HuggingFace
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_type:
+        description: "Source type"
+        required: false
+        default: "pikpak"
+        type: choice
+        options:
+          - pikpak
+      auth_type:
+        description: "Authentication method"
+        required: true
+        default: "webdav"
+        type: choice
+        options:
+          - pat
+          - webdav
+
+      # PAT auth
+      pikpak_pat:
+        description: "PikPak Personal Access Token (when auth_type = pat)"
+        required: false
+        type: string
+
+      # WebDAV auth
+      webdav_url:
+        description: "PikPak WebDAV URL (when auth_type = webdav)"
+        required: false
+        default: "https://dav.pikpak.ai"
+        type: string
+      webdav_user:
+        description: "PikPak WebDAV Username (optional if PIKPAK_WEBDAV_USER secret is set)"
+        required: false
+        type: string
+      webdav_pass:
+        description: "PikPak WebDAV Password (optional if PIKPAK_WEBDAV_PASS secret is set)"
+        required: false
+        type: string
+      webdav_path:
+        description: "PikPak WebDAV file or folder path"
+        required: false
+        default: "/"
+        type: string
+
+      # Hugging Face
+      hf_token:
+        description: "Hugging Face Token"
+        required: true
+        type: string
+      repo_id:
+        description: "Hugging Face Repo ID (e.g. username/reponame)"
+        required: true
+        type: string
+      repo_type:
+        description: "Hugging Face Repo Type"
+        required: true
+        default: "model"
+        type: choice
+        options:
+          - model
+          - dataset
+          - space
+
+jobs:
+  transfer:
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Create working directories
+        run: |
+          mkdir -p "$RUNNER_TEMP/pikpak"
+          mkdir -p "$RUNNER_TEMP/meta"
+
+      - name: Mask sensitive inputs
+        run: |
+          cat << 'EOF' > "$RUNNER_TEMP/mask_inputs.py"
+          import json, os
+
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+              inputs = json.load(f).get("inputs", {})
+
+          for key in ("pikpak_pat", "webdav_user", "webdav_pass", "hf_token"):
+              value = inputs.get(key, "")
+              if not value:
+                  continue
+              value = str(value)
+              escaped = value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::add-mask::{escaped}", flush=True)
+          EOF
+          python "$RUNNER_TEMP/mask_inputs.py"
+
+      - name: Validate inputs
+        env:
+          AUTH_TYPE:   ${{ github.event.inputs.auth_type || 'webdav' }}
+          PIKPAK_PAT:  ${{ github.event.inputs.pikpak_pat }}
+          WEBDAV_URL:  ${{ github.event.inputs.webdav_url }}
+          WEBDAV_USER: ${{ github.event.inputs.webdav_user || secrets.PIKPAK_WEBDAV_USER }}
+          WEBDAV_PASS: ${{ github.event.inputs.webdav_pass || secrets.PIKPAK_WEBDAV_PASS }}
+          HF_TOKEN:    ${{ github.event.inputs.hf_token }}
+          REPO_ID:     ${{ github.event.inputs.repo_id }}
+        run: |
+          cat << 'EOF' > "$RUNNER_TEMP/validate.py"
+          import os, sys
+
+          auth = os.environ.get("AUTH_TYPE", "webdav").strip().lower()
+          errors = []
+          if auth == "webdav":
+              if not os.environ.get("WEBDAV_URL", "").strip():
+                  errors.append("'webdav_url' is required when auth_type = webdav")
+              if not os.environ.get("WEBDAV_USER", "").strip() or not os.environ.get("WEBDAV_PASS", ""):
+                  errors.append("provide 'webdav_user'/'webdav_pass' or set PIKPAK_WEBDAV_USER/PIKPAK_WEBDAV_PASS secrets")
+          elif auth == "pat":
+              if not os.environ.get("PIKPAK_PAT", "").strip():
+                  errors.append("'pikpak_pat' is required when auth_type = pat")
+          else:
+              errors.append(f"Unknown auth_type: {auth!r}")
+
+          if not os.environ.get("HF_TOKEN", "").strip():
+              errors.append("'hf_token' is required")
+          if not os.environ.get("REPO_ID", "").strip():
+              errors.append("'repo_id' is required")
+
+          if errors:
+              print("\n".join(errors))
+              sys.exit(1)
+          print(f"Validation passed (auth_type: {auth})")
+          EOF
+          python "$RUNNER_TEMP/validate.py"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies (PAT)
+        if: ${{ github.event.inputs.auth_type == 'pat' }}
+        run: |
+          python -m pip install --upgrade pip
+          pip install "pikpakapi==0.1.11" huggingface_hub
+          choco install aria2 -y --no-progress
+
+      - name: Install dependencies (WebDAV)
+        if: ${{ (github.event.inputs.auth_type || 'webdav') == 'webdav' }}
+        run: |
+          python -m pip install --upgrade pip
+          pip install huggingface_hub
+          choco install rclone -y --no-progress
+
+      - name: "[WebDAV] Download via rclone (16-stream)"
+        if: ${{ (github.event.inputs.auth_type || 'webdav') == 'webdav' }}
+        env:
+          WEBDAV_URL:  ${{ github.event.inputs.webdav_url || 'https://dav.pikpak.ai' }}
+          WEBDAV_USER: ${{ github.event.inputs.webdav_user || secrets.PIKPAK_WEBDAV_USER }}
+          WEBDAV_PASS: ${{ github.event.inputs.webdav_pass || secrets.PIKPAK_WEBDAV_PASS }}
+          TARGET_PATH: ${{ github.event.inputs.webdav_path || '/' }}
+        run: |
+          export RCLONE_CONFIG_PIKPAK_TYPE=webdav
+          export RCLONE_CONFIG_PIKPAK_URL="$WEBDAV_URL"
+          export RCLONE_CONFIG_PIKPAK_VENDOR=other
+          export RCLONE_CONFIG_PIKPAK_USER="$WEBDAV_USER"
+          export RCLONE_CONFIG_PIKPAK_PASS=$(rclone obscure "$WEBDAV_PASS")
+
+          rclone copy "pikpak:$TARGET_PATH" "$RUNNER_TEMP/pikpak" \
+            --multi-thread-streams=16 \
+            --multi-thread-cutoff=8M \
+            --transfers=4 \
+            --buffer-size=64M \
+            --retries=5 \
+            --low-level-retries=10 \
+            --stats=5s \
+            -v
+
+      - name: "[PAT] Download via PikPak API + aria2c"
+        if: ${{ github.event.inputs.auth_type == 'pat' }}
+        env:
+          PIKPAK_PAT: ${{ github.event.inputs.pikpak_pat }}
+        run: |
+          cat << 'EOF' > "$RUNNER_TEMP/pat_download.py"
+          import asyncio, json, os, subprocess, sys
+          from pikpakapi import PikPakApi
+
+          RUNNER_TEMP = os.environ.get("RUNNER_TEMP", ".")
+          STORAGE_DIR = os.path.join(RUNNER_TEMP, "pikpak")
+          PAT = os.environ["PIKPAK_PAT"].strip()
+
+          async def main():
+              client = PikPakApi(username="__pat__", password="__pat__")
+              client.access_token = PAT
+
+              async def crawl(folder_id, rel_dir):
+                  token = None
+                  while True:
+                      res = await client.file_list(size=100, parent_id=folder_id, next_page_token=token)
+                      for item in res.get("files") or []:
+                          name = item["name"]
+                          if item["kind"].endswith("folder"):
+                              await crawl(item["id"], os.path.join(rel_dir, name))
+                          else:
+                              dl = await client.get_download_url(item["id"])
+                              url = dl["web_content_link"]
+                              print(f"::add-mask::{url}", flush=True)
+                              dest_dir = os.path.join(STORAGE_DIR, rel_dir)
+                              os.makedirs(dest_dir, exist_ok=True)
+                              print(f"Downloading: {os.path.join(rel_dir, name)}")
+                              subprocess.run([
+                                  "aria2c", f"--dir={dest_dir}", f"--out={name}",
+                                  "--max-connection-per-server=16", "--split=16",
+                                  "--min-split-size=1M", "--file-allocation=none",
+                                  "--header=Referer: https://mypikpak.com", url,
+                              ], check=True)
+                      token = res.get("next_page_token")
+                      if not token:
+                          break
+
+              try:
+                  await crawl(None, "")
+              finally:
+                  await client.httpx_client.aclose()
+
+          asyncio.run(main())
+          EOF
+          python "$RUNNER_TEMP/pat_download.py"
+
+      - name: List downloaded files
+        run: |
+          cat << 'EOF' > "$RUNNER_TEMP/list_files.py"
+          import os
+          storage = os.path.join(os.environ.get("RUNNER_TEMP", "."), "pikpak")
+          for root, _, files in os.walk(storage):
+              for file in files:
+                  full = os.path.join(root, file)
+                  print(f"{os.path.getsize(full) / (1024 * 1024):>8.2f} MB  {os.path.relpath(full, storage)}")
+          EOF
+          python "$RUNNER_TEMP/list_files.py"
+
+      - name: Upload to HuggingFace
+        env:
+          HF_TOKEN:  ${{ github.event.inputs.hf_token }}
+          REPO_ID:   ${{ github.event.inputs.repo_id }}
+          REPO_TYPE: ${{ github.event.inputs.repo_type || 'model' }}
+        run: |
+          cat << 'EOF' > "$RUNNER_TEMP/hf_upload.py"
+          import os, sys
+          from huggingface_hub import HfApi
+
+          TOKEN = os.environ["HF_TOKEN"]
+          REPO_ID = os.environ["REPO_ID"]
+          REPO_TYPE = os.environ["REPO_TYPE"]
+          STORAGE_DIR = os.path.join(os.environ.get("RUNNER_TEMP", "."), "pikpak")
+          api = HfApi()
+
+          if not any(files for _, _, files in os.walk(STORAGE_DIR)):
+              print("No downloaded files to upload.")
+              sys.exit(0)
+
+          api.create_repo(repo_id=REPO_ID, repo_type=REPO_TYPE, token=TOKEN, exist_ok=True)
+          api.upload_folder(folder_path=STORAGE_DIR, repo_id=REPO_ID, repo_type=REPO_TYPE, token=TOKEN)
+          print(f"Uploaded to https://huggingface.co/{REPO_ID}")
+          EOF
+          python "$RUNNER_TEMP/hf_upload.py"
