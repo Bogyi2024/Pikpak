@@ -149,43 +149,6 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Start PikPak WebDAV Docker bridge (Free Account)
-        if: ${{ github.event.inputs.auth_type == 'free_webdav' }}
-        env:
-          PIKPAK_USER: ${{ github.event.inputs.webdav_user }}
-          PIKPAK_PASS: ${{ github.event.inputs.webdav_pass }}
-        run: |
-          docker run -d \
-            --name pikpak-webdav \
-            --network host \
-            ghcr.io/messense/pikpak-webdav:latest \
-            --username "$PIKPAK_USER" \
-            --password "$PIKPAK_PASS" \
-            --webdav-user admin \
-            --webdav-password admin
-
-      - name: Wait for WebDAV bridge on port 9867 (Free Account)
-        if: ${{ github.event.inputs.auth_type == 'free_webdav' }}
-        run: |
-          for i in $(seq 1 30); do
-            if ! [ "$(docker inspect -f '{{.State.Running}}' pikpak-webdav 2>/dev/null)" = "true" ]; then
-              echo "pikpak-webdav container exited unexpectedly (possible login or CAPTCHA block)."
-              docker logs pikpak-webdav || true
-              exit 1
-            fi
-
-            if (echo > /dev/tcp/127.0.0.1/9867) >/dev/null 2>&1; then
-              echo "PikPak WebDAV bridge is listening on 127.0.0.1:9867."
-              exit 0
-            fi
-
-            sleep 2
-          done
-
-          echo "Timed out waiting for port 9867."
-          docker logs pikpak-webdav || true
-          exit 1
-
       - name: Install dependencies (PAT)
         if: ${{ github.event.inputs.auth_type == 'pat' }}
         run: |
@@ -200,7 +163,7 @@ jobs:
           pip install -U huggingface_hub
           choco install rclone -y --no-progress
 
-      - name: Install dependencies (Free Account WebDAV)
+      - name: Install dependencies (Free Account via rclone PikPak)
         if: ${{ github.event.inputs.auth_type == 'free_webdav' }}
         run: |
           python3 -m pip install --upgrade pip
@@ -249,16 +212,28 @@ jobs:
                   print(f"HF repo/bucket not yet populated or could not be listed ({exc}); treating as empty.")
               return existing
 
-          def list_webdav_files():
+          def build_rclone_env():
+              user = os.environ.get("WEBDAV_USER", "").strip()
+              pw = os.environ.get("WEBDAV_PASS", "")
+              obscured = subprocess.check_output(["rclone", "obscure", pw], text=True).strip()
+              env = os.environ.copy()
               if AUTH_TYPE == "free_webdav":
-                  url = "http://127.0.0.1:9867"
-                  user = "admin"
-                  pw = "admin"
+                  env.update({
+                      "RCLONE_CONFIG_PIKPAK_TYPE": "pikpak",
+                      "RCLONE_CONFIG_PIKPAK_USER": user,
+                      "RCLONE_CONFIG_PIKPAK_PASS": obscured,
+                  })
               else:
-                  url = os.environ.get("WEBDAV_URL", "https://dav.pikpak.ai").strip()
-                  user = os.environ.get("WEBDAV_USER", "")
-                  pw = os.environ.get("WEBDAV_PASS", "")
+                  env.update({
+                      "RCLONE_CONFIG_PIKPAK_TYPE": "webdav",
+                      "RCLONE_CONFIG_PIKPAK_URL": os.environ.get("WEBDAV_URL", "https://dav.pikpak.ai").strip(),
+                      "RCLONE_CONFIG_PIKPAK_VENDOR": "other",
+                      "RCLONE_CONFIG_PIKPAK_USER": user,
+                      "RCLONE_CONFIG_PIKPAK_PASS": obscured,
+                  })
+              return env
 
+          def list_rclone_files():
               raw_targets = ""
               evt_path = os.environ.get("GITHUB_EVENT_PATH", "")
               if evt_path and os.path.isfile(evt_path):
@@ -267,16 +242,7 @@ jobs:
               raw_targets = raw_targets.strip() or os.environ.get("TARGET_PATH", "/").strip() or "/"
               targets = [line.strip() for line in raw_targets.splitlines() if line.strip()] or ["/"]
 
-              obscured = subprocess.check_output(["rclone", "obscure", pw], text=True).strip()
-              env = os.environ.copy()
-              env.update({
-                  "RCLONE_CONFIG_PIKPAK_TYPE": "webdav",
-                  "RCLONE_CONFIG_PIKPAK_URL": url,
-                  "RCLONE_CONFIG_PIKPAK_VENDOR": "other",
-                  "RCLONE_CONFIG_PIKPAK_USER": user,
-                  "RCLONE_CONFIG_PIKPAK_PASS": obscured,
-              })
-
+              env = build_rclone_env()
               files = []
               seen_remote = set()
               for target in targets:
@@ -343,7 +309,7 @@ jobs:
 
           existing = fetch_existing_hf_files()
           if AUTH_TYPE in ("webdav", "free_webdav"):
-              all_files = list_webdav_files()
+              all_files = list_rclone_files()
           else:
               all_files = asyncio.run(list_pat_files())
               raw_targets = os.environ.get("TARGET_PATH", "/").strip()
@@ -368,7 +334,7 @@ jobs:
           with open(PLAN_PATH, "w", encoding="utf-8") as fp:
               json.dump(to_transfer, fp, indent=2)
           EOF
-          python "$RUNNER_TEMP/plan_transfer.py"
+          python3 "$RUNNER_TEMP/plan_transfer.py" || python "$RUNNER_TEMP/plan_transfer.py"
 
       - name: Batched Download -> Upload to HF -> Delete Local (Unlimited Size)
         env:
@@ -396,7 +362,7 @@ jobs:
           os.environ["HF_TOKEN"] = HF_TOKEN
 
           # Ubuntu runner has ~14 GB free disk; process 1 file at a time for free_webdav
-          BATCH_MAX_BYTES = (1 if AUTH_TYPE == "free_webdav" else 50 * (1024 ** 3))
+          BATCH_MAX_BYTES = 50 * (1024 ** 3)
 
           with open(PLAN_PATH, encoding="utf-8") as fp:
               files = json.load(fp)
@@ -415,10 +381,10 @@ jobs:
           batches = []
           cur, cur_bytes = [], 0
           for f in files:
-              sz = max(0, int(f.get("size") or 0))
               if AUTH_TYPE == "free_webdav":
                   batches.append([f])
                   continue
+              sz = max(0, int(f.get("size") or 0))
               if cur and cur_bytes + sz > BATCH_MAX_BYTES:
                   batches.append(cur)
                   cur, cur_bytes = [], 0
@@ -431,23 +397,24 @@ jobs:
 
           rclone_env = None
           if AUTH_TYPE in ("webdav", "free_webdav"):
-              if AUTH_TYPE == "free_webdav":
-                  url = "http://127.0.0.1:9867"
-                  user = "admin"
-                  pw = "admin"
-              else:
-                  url = os.environ.get("WEBDAV_URL", "https://dav.pikpak.ai").strip()
-                  user = os.environ.get("WEBDAV_USER", "")
-                  pw = os.environ.get("WEBDAV_PASS", "")
+              user = os.environ.get("WEBDAV_USER", "").strip()
+              pw = os.environ.get("WEBDAV_PASS", "")
               obscured = subprocess.check_output(["rclone", "obscure", pw], text=True).strip()
               rclone_env = os.environ.copy()
-              rclone_env.update({
-                  "RCLONE_CONFIG_PIKPAK_TYPE": "webdav",
-                  "RCLONE_CONFIG_PIKPAK_URL": url,
-                  "RCLONE_CONFIG_PIKPAK_VENDOR": "other",
-                  "RCLONE_CONFIG_PIKPAK_USER": user,
-                  "RCLONE_CONFIG_PIKPAK_PASS": obscured,
-              })
+              if AUTH_TYPE == "free_webdav":
+                  rclone_env.update({
+                      "RCLONE_CONFIG_PIKPAK_TYPE": "pikpak",
+                      "RCLONE_CONFIG_PIKPAK_USER": user,
+                      "RCLONE_CONFIG_PIKPAK_PASS": obscured,
+                  })
+              else:
+                  rclone_env.update({
+                      "RCLONE_CONFIG_PIKPAK_TYPE": "webdav",
+                      "RCLONE_CONFIG_PIKPAK_URL": os.environ.get("WEBDAV_URL", "https://dav.pikpak.ai").strip(),
+                      "RCLONE_CONFIG_PIKPAK_VENDOR": "other",
+                      "RCLONE_CONFIG_PIKPAK_USER": user,
+                      "RCLONE_CONFIG_PIKPAK_PASS": obscured,
+                  })
 
           async def download_pat_batch(batch):
               from pikpakapi import PikPakApi
@@ -474,7 +441,7 @@ jobs:
               finally:
                   await client.httpx_client.aclose()
 
-          def download_webdav_batch(batch):
+          def download_rclone_batch(batch):
               by_root = {}
               singles = []
               for f in batch:
@@ -556,7 +523,7 @@ jobs:
               BATCH_DIR.mkdir(parents=True, exist_ok=True)
 
               if AUTH_TYPE in ("webdav", "free_webdav"):
-                  download_webdav_batch(batch)
+                  download_rclone_batch(batch)
               else:
                   asyncio.run(download_pat_batch(batch))
 
@@ -566,8 +533,4 @@ jobs:
 
           print(f"\nAll {len(batches)} batch(es) completed!")
           EOF
-          python "$RUNNER_TEMP/run_batches.py"
-
-      - name: Stop PikPak WebDAV bridge (Free Account)
-        if: ${{ always() && github.event.inputs.auth_type == 'free_webdav' }}
-        run: docker rm -f pikpak-webdav || true
+          python3 "$RUNNER_TEMP/run_batches.py" || python "$RUNNER_TEMP/run_batches.py"
