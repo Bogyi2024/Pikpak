@@ -589,26 +589,32 @@ jobs:
                       "aria2c",
                       f"--dir={dest_path.parent}",
                       f"--out={dest_path.name}",
-                      "--max-connection-per-server=16",
-                      "--split=16",
-                      "--min-split-size=1M",
+                      f"--user-agent={user_agent}",
+                      "--max-connection-per-server=8",
+                      "--split=8",
+                      "--min-split-size=4M",
+                      "--max-tries=5",
+                      "--retry-wait=3",
                       "--file-allocation=none",
-                      "--header=Referer: https://mypikpak.com",
+                      "--header=Referer: https://mypikpak.com/",
                       dl_url,
                   ])
-                  procs.append((f["rel_path"], proc))
-                  time.sleep(2)
-                  try:
-                      pikpak_api("POST", "https://api-drive.mypikpak.com/drive/v1/files:delete", {"ids": [fid]})
-                      print(f"Permanently deleted from PikPak after getting link: {f['rel_path']}")
-                  except Exception as exc:
-                      print(f"::warning::Direct API delete failed ({exc}); using rclone deletefile...")
+                  time.sleep(4)
+                  if proc.poll() is not None and proc.returncode != 0:
+                      print(f"::warning::aria2c failed early (exit {proc.returncode}) for {f['rel_path']}; keeping file on PikPak and falling back to rclone...")
+                      download_rclone_batch([f])
+                      if dest_path.is_file() and dest_path.stat().st_size > 0:
+                          rclone_perm_delete(f["remote_path"])
+                      else:
+                          raise RuntimeError(f"Both aria2c and rclone failed to download {f['rel_path']}")
+                  else:
                       rclone_perm_delete(f["remote_path"])
+                      procs.append((f["rel_path"], dest_path, proc))
 
-              for rel_path, proc in procs:
+              for rel_path, dest_path, proc in procs:
                   rc = proc.wait()
-                  if rc != 0:
-                      print(f"::warning::aria2c exited with {rc} for {rel_path}")
+                  if rc != 0 or not dest_path.is_file():
+                      raise RuntimeError(f"aria2c failed with exit {rc} for {rel_path}")
 
           def upload_batch(batch):
               if REPO_TYPE == "bucket":
