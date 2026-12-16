@@ -176,7 +176,7 @@ jobs:
             sudo apt-get update -qq && sudo apt-get install -y -qq aria2
           fi
           curl -fsSL https://rclone.org/install.sh | sudo bash
-          rclone config create pikpak pikpak user="$PIKPAK_USER" pass="$PIKPAK_PASS"
+          rclone config create pikpak pikpak user="$PIKPAK_USER" pass="$PIKPAK_PASS" >/dev/null
 
       - name: Check HF existing files & build transfer batches
         env:
@@ -198,7 +198,6 @@ jobs:
           RUNNER_TEMP = os.environ.get("RUNNER_TEMP", ".")
           PLAN_PATH = os.path.join(RUNNER_TEMP, "meta", "plan.json")
           AUTH_TYPE = os.environ.get("AUTH_TYPE", "webdav").strip().lower()
-          DELETE_AFTER_LINK = os.environ.get("DELETE_AFTER_LINK", "false").strip().lower() == "true"
           HF_TOKEN = os.environ["HF_TOKEN"].strip()
           REPO_ID = os.environ["REPO_ID"].strip()
           REPO_TYPE = os.environ.get("REPO_TYPE", "model").strip().lower()
@@ -363,6 +362,7 @@ jobs:
           PLAN_PATH = os.path.join(RUNNER_TEMP, "meta", "plan.json")
           BATCH_DIR = Path(os.path.join(RUNNER_TEMP, "pikpak_batch"))
           AUTH_TYPE = os.environ.get("AUTH_TYPE", "webdav").strip().lower()
+          DELETE_AFTER_LINK = os.environ.get("DELETE_AFTER_LINK", "false").strip().lower() == "true"
           HF_TOKEN = os.environ["HF_TOKEN"].strip()
           REPO_ID = os.environ["REPO_ID"].strip()
           REPO_TYPE = os.environ.get("REPO_TYPE", "model").strip().lower()
