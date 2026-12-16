@@ -503,20 +503,28 @@ jobs:
           def download_free_and_delete_after_link(batch):
               import configparser, time, urllib.request, urllib.error
               conf_path = Path.home() / ".config" / "rclone" / "rclone.conf"
-              cp = configparser.ConfigParser()
-              cp.read(conf_path, encoding="utf-8")
-              sec = cp["pikpak"]
-              token_data = json.loads(sec.get("token", "{}"))
-              access_token = token_data.get("access_token", "")
-              device_id = sec.get("device_id", "")
-              user_agent = sec.get("user_agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:129.0) Gecko/20100101 Firefox/129.0")
+
+              def load_rclone_creds(refresh=False):
+                  if refresh:
+                      subprocess.run(["rclone", "lsd", "pikpak:"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                  cp = configparser.ConfigParser()
+                  cp.read(conf_path, encoding="utf-8")
+                  sec = cp["pikpak"]
+                  tok = json.loads(sec.get("token", "{}")).get("access_token", "")
+                  cap = json.loads(sec.get("captcha_token", "{}")).get("captcha_token", "")
+                  dev = sec.get("device_id", "")
+                  ua = sec.get("user_agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:129.0) Gecko/20100101 Firefox/129.0")
+                  return tok, cap, dev, ua
+
+              access_token, captcha_token, device_id, user_agent = load_rclone_creds(refresh=True)
 
               if not access_token:
                   print("::warning::No access_token in rclone.conf; falling back to rclone without delete_after_link.")
                   download_rclone_batch(batch)
                   return
 
-              def pikpak_api(method, url, payload=None):
+              def pikpak_api(method, url, payload=None, retry=True):
+                  nonlocal access_token, captcha_token, device_id, user_agent
                   headers = {
                       "Authorization": f"Bearer {access_token}",
                       "User-Agent": user_agent,
@@ -524,10 +532,19 @@ jobs:
                   }
                   if device_id:
                       headers["X-Device-Id"] = device_id
+                  if captcha_token:
+                      headers["X-Captcha-Token"] = captcha_token
                   data = json.dumps(payload).encode("utf-8") if payload is not None else None
                   req = urllib.request.Request(url, data=data, headers=headers, method=method)
-                  with urllib.request.urlopen(req, timeout=30) as resp:
-                      return json.loads(resp.read().decode("utf-8") or "{}")
+                  try:
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          return json.loads(resp.read().decode("utf-8") or "{}")
+                  except urllib.error.HTTPError as err:
+                      err_body = err.read().decode("utf-8", errors="replace")
+                      if retry and err.code in (400, 401):
+                          access_token, captcha_token, device_id, user_agent = load_rclone_creds(refresh=True)
+                          return pikpak_api(method, url, payload=payload, retry=False)
+                      raise RuntimeError(f"HTTP {err.code}: {err_body[:300]}")
 
               procs = []
               for f in batch:
@@ -536,7 +553,12 @@ jobs:
                       print(f"::warning::Missing file ID for {f['rel_path']}; downloading with rclone.")
                       download_rclone_batch([f])
                       continue
-                  info = pikpak_api("GET", f"https://api-drive.mypikpak.com/drive/v1/files/{fid}?usage=FETCH")
+                  try:
+                      info = pikpak_api("GET", f"https://api-drive.mypikpak.com/drive/v1/files/{fid}?usage=FETCH")
+                  except Exception as exc:
+                      print(f"::warning::PikPak API fetch failed for {f['rel_path']} ({exc}); falling back to rclone.")
+                      download_rclone_batch([f])
+                      continue
                   dl_url = info.get("web_content_link") or ""
                   if not dl_url:
                       for m in (info.get("medias") or []):
