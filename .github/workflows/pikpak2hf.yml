@@ -3,13 +3,14 @@ name: PikPak (PAT, VIP WebDAV, or Free Account) -> HuggingFace
 on:
   workflow_dispatch:
     inputs:
-      source_type:
-        description: "Source type"
+      delete_after_link:
+        description: "Permanently delete from PikPak right after getting download link (free_webdav)"
         required: false
-        default: "pikpak"
+        default: "false"
         type: choice
         options:
-          - pikpak
+          - "false"
+          - "true"
       auth_type:
         description: "Authentication method"
         required: true
@@ -171,6 +172,9 @@ jobs:
         run: |
           python3 -m pip install --upgrade pip
           pip install -U huggingface_hub
+          if [ "${{ github.event.inputs.delete_after_link || 'false' }}" = "true" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq aria2
+          fi
           curl -fsSL https://rclone.org/install.sh | sudo bash
           rclone config create pikpak pikpak user="$PIKPAK_USER" pass="$PIKPAK_PASS"
 
@@ -194,6 +198,7 @@ jobs:
           RUNNER_TEMP = os.environ.get("RUNNER_TEMP", ".")
           PLAN_PATH = os.path.join(RUNNER_TEMP, "meta", "plan.json")
           AUTH_TYPE = os.environ.get("AUTH_TYPE", "webdav").strip().lower()
+          DELETE_AFTER_LINK = os.environ.get("DELETE_AFTER_LINK", "false").strip().lower() == "true"
           HF_TOKEN = os.environ["HF_TOKEN"].strip()
           REPO_ID = os.environ["REPO_ID"].strip()
           REPO_TYPE = os.environ.get("REPO_TYPE", "model").strip().lower()
@@ -268,6 +273,7 @@ jobs:
                       seen_remote.add(remote)
                       is_single = len(entries) == 1 and target != "/" and PurePosixPath(target).name == rel
                       files.append({
+                          "id": str(entry.get("ID") or ""),
                           "rel_path": rel,
                           "remote_path": remote,
                           "target_root": "" if is_single else target,
@@ -338,7 +344,8 @@ jobs:
 
       - name: Batched Download -> Upload to HF -> Delete Local (Unlimited Size)
         env:
-          AUTH_TYPE:   ${{ github.event.inputs.auth_type || 'webdav' }}
+          AUTH_TYPE:         ${{ github.event.inputs.auth_type || 'webdav' }}
+          DELETE_AFTER_LINK: ${{ github.event.inputs.delete_after_link || 'false' }}
           PIKPAK_PAT:  ${{ github.event.inputs.pikpak_pat }}
           WEBDAV_URL:  ${{ github.event.inputs.webdav_url || 'https://dav.pikpak.ai' }}
           WEBDAV_USER: ${{ github.event.inputs.webdav_user || secrets.PIKPAK_WEBDAV_USER }}
@@ -493,6 +500,81 @@ jobs:
                   if res.returncode != 0:
                       print(f"::warning::rclone copyto failed for {f['remote_path']} (exit {res.returncode}); skipping.")
 
+          def download_free_and_delete_after_link(batch):
+              import configparser, time, urllib.request, urllib.error
+              conf_path = Path.home() / ".config" / "rclone" / "rclone.conf"
+              cp = configparser.ConfigParser()
+              cp.read(conf_path, encoding="utf-8")
+              sec = cp["pikpak"]
+              token_data = json.loads(sec.get("token", "{}"))
+              access_token = token_data.get("access_token", "")
+              device_id = sec.get("device_id", "")
+              user_agent = sec.get("user_agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:129.0) Gecko/20100101 Firefox/129.0")
+
+              if not access_token:
+                  print("::warning::No access_token in rclone.conf; falling back to rclone without delete_after_link.")
+                  download_rclone_batch(batch)
+                  return
+
+              def pikpak_api(method, url, payload=None):
+                  headers = {
+                      "Authorization": f"Bearer {access_token}",
+                      "User-Agent": user_agent,
+                      "Content-Type": "application/json",
+                  }
+                  if device_id:
+                      headers["X-Device-Id"] = device_id
+                  data = json.dumps(payload).encode("utf-8") if payload is not None else None
+                  req = urllib.request.Request(url, data=data, headers=headers, method=method)
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      return json.loads(resp.read().decode("utf-8") or "{}")
+
+              procs = []
+              for f in batch:
+                  fid = (f.get("id") or "").strip()
+                  if not fid:
+                      print(f"::warning::Missing file ID for {f['rel_path']}; downloading with rclone.")
+                      download_rclone_batch([f])
+                      continue
+                  info = pikpak_api("GET", f"https://api-drive.mypikpak.com/drive/v1/files/{fid}?usage=FETCH")
+                  dl_url = info.get("web_content_link") or ""
+                  if not dl_url:
+                      for m in (info.get("medias") or []):
+                          if (m.get("link") or {}).get("url"):
+                              dl_url = m["link"]["url"]
+                              break
+                  if not dl_url:
+                      print(f"::warning::No download URL for {f['rel_path']}; downloading with rclone.")
+                      download_rclone_batch([f])
+                      continue
+
+                  print(f"::add-mask::{dl_url}", flush=True)
+                  dest_path = BATCH_DIR / f["rel_path"]
+                  dest_path.parent.mkdir(parents=True, exist_ok=True)
+                  proc = subprocess.Popen([
+                      "aria2c",
+                      f"--dir={dest_path.parent}",
+                      f"--out={dest_path.name}",
+                      "--max-connection-per-server=16",
+                      "--split=16",
+                      "--min-split-size=1M",
+                      "--file-allocation=none",
+                      "--header=Referer: https://mypikpak.com",
+                      dl_url,
+                  ])
+                  procs.append((f["rel_path"], proc))
+                  time.sleep(2)
+                  try:
+                      pikpak_api("POST", "https://api-drive.mypikpak.com/drive/v1/files:delete", {"ids": [fid]})
+                      print(f"Permanently deleted from PikPak after getting link: {f['rel_path']}")
+                  except Exception as exc:
+                      print(f"::warning::Permanent delete failed for {f['rel_path']}: {exc}")
+
+              for rel_path, proc in procs:
+                  rc = proc.wait()
+                  if rc != 0:
+                      print(f"::warning::aria2c exited with {rc} for {rel_path}")
+
           def upload_batch(batch):
               if REPO_TYPE == "bucket":
                   adds = []
@@ -516,7 +598,9 @@ jobs:
               shutil.rmtree(BATCH_DIR, ignore_errors=True)
               BATCH_DIR.mkdir(parents=True, exist_ok=True)
 
-              if AUTH_TYPE in ("webdav", "free_webdav"):
+              if AUTH_TYPE == "free_webdav" and DELETE_AFTER_LINK:
+                  download_free_and_delete_after_link(batch)
+              elif AUTH_TYPE in ("webdav", "free_webdav"):
                   download_rclone_batch(batch)
               else:
                   asyncio.run(download_pat_batch(batch))
