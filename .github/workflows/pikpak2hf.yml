@@ -165,10 +165,14 @@ jobs:
 
       - name: Install dependencies (Free Account via rclone PikPak)
         if: ${{ github.event.inputs.auth_type == 'free_webdav' }}
+        env:
+          PIKPAK_USER: ${{ github.event.inputs.webdav_user }}
+          PIKPAK_PASS: ${{ github.event.inputs.webdav_pass }}
         run: |
           python3 -m pip install --upgrade pip
           pip install -U huggingface_hub
           curl -fsSL https://rclone.org/install.sh | sudo bash
+          rclone config create pikpak pikpak user="$PIKPAK_USER" pass="$PIKPAK_PASS"
 
       - name: Check HF existing files & build transfer batches
         env:
@@ -213,24 +217,20 @@ jobs:
               return existing
 
           def build_rclone_env():
+              env = os.environ.copy()
+              if AUTH_TYPE == "free_webdav":
+                  # Use [pikpak] remote (with OAuth token) created in rclone.conf
+                  return env
               user = os.environ.get("WEBDAV_USER", "").strip()
               pw = os.environ.get("WEBDAV_PASS", "")
               obscured = subprocess.check_output(["rclone", "obscure", pw], text=True).strip()
-              env = os.environ.copy()
-              if AUTH_TYPE == "free_webdav":
-                  env.update({
-                      "RCLONE_CONFIG_PIKPAK_TYPE": "pikpak",
-                      "RCLONE_CONFIG_PIKPAK_USER": user,
-                      "RCLONE_CONFIG_PIKPAK_PASS": obscured,
-                  })
-              else:
-                  env.update({
-                      "RCLONE_CONFIG_PIKPAK_TYPE": "webdav",
-                      "RCLONE_CONFIG_PIKPAK_URL": os.environ.get("WEBDAV_URL", "https://dav.pikpak.ai").strip(),
-                      "RCLONE_CONFIG_PIKPAK_VENDOR": "other",
-                      "RCLONE_CONFIG_PIKPAK_USER": user,
-                      "RCLONE_CONFIG_PIKPAK_PASS": obscured,
-                  })
+              env.update({
+                  "RCLONE_CONFIG_PIKPAK_TYPE": "webdav",
+                  "RCLONE_CONFIG_PIKPAK_URL": os.environ.get("WEBDAV_URL", "https://dav.pikpak.ai").strip(),
+                  "RCLONE_CONFIG_PIKPAK_VENDOR": "other",
+                  "RCLONE_CONFIG_PIKPAK_USER": user,
+                  "RCLONE_CONFIG_PIKPAK_PASS": obscured,
+              })
               return env
 
           def list_rclone_files():
@@ -396,25 +396,20 @@ jobs:
           print(f"Processing {len(files)} file(s) across {len(batches)} batch(es)...")
 
           rclone_env = None
-          if AUTH_TYPE in ("webdav", "free_webdav"):
+          if AUTH_TYPE == "free_webdav":
+              rclone_env = os.environ.copy()
+          elif AUTH_TYPE == "webdav":
               user = os.environ.get("WEBDAV_USER", "").strip()
               pw = os.environ.get("WEBDAV_PASS", "")
               obscured = subprocess.check_output(["rclone", "obscure", pw], text=True).strip()
               rclone_env = os.environ.copy()
-              if AUTH_TYPE == "free_webdav":
-                  rclone_env.update({
-                      "RCLONE_CONFIG_PIKPAK_TYPE": "pikpak",
-                      "RCLONE_CONFIG_PIKPAK_USER": user,
-                      "RCLONE_CONFIG_PIKPAK_PASS": obscured,
-                  })
-              else:
-                  rclone_env.update({
-                      "RCLONE_CONFIG_PIKPAK_TYPE": "webdav",
-                      "RCLONE_CONFIG_PIKPAK_URL": os.environ.get("WEBDAV_URL", "https://dav.pikpak.ai").strip(),
-                      "RCLONE_CONFIG_PIKPAK_VENDOR": "other",
-                      "RCLONE_CONFIG_PIKPAK_USER": user,
-                      "RCLONE_CONFIG_PIKPAK_PASS": obscured,
-                  })
+              rclone_env.update({
+                  "RCLONE_CONFIG_PIKPAK_TYPE": "webdav",
+                  "RCLONE_CONFIG_PIKPAK_URL": os.environ.get("WEBDAV_URL", "https://dav.pikpak.ai").strip(),
+                  "RCLONE_CONFIG_PIKPAK_VENDOR": "other",
+                  "RCLONE_CONFIG_PIKPAK_USER": user,
+                  "RCLONE_CONFIG_PIKPAK_PASS": obscured,
+              })
 
           async def download_pat_batch(batch):
               from pikpakapi import PikPakApi
