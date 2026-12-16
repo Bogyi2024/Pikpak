@@ -445,6 +445,7 @@ jobs:
 
               if AUTH_TYPE == "free_webdav":
                   common_flags = [
+                      "--disable", "NoMultiThreading",
                       "--transfers=4",
                       "--multi-thread-streams=32",
                       "--multi-thread-chunk-size=8M",
