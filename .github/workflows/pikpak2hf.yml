@@ -361,8 +361,8 @@ jobs:
           REPO_TYPE = os.environ.get("REPO_TYPE", "model").strip().lower()
           os.environ["HF_TOKEN"] = HF_TOKEN
 
-          # Ubuntu runner has ~14 GB free disk; process 1 file at a time for free_webdav
-          BATCH_MAX_BYTES = 50 * (1024 ** 3)
+          # Ubuntu runner has ~14 GB free disk; cap free_webdav batches at 8 GB (single >8 GB file gets its own batch)
+          BATCH_MAX_BYTES = (8 if AUTH_TYPE == "free_webdav" else 50) * (1024 ** 3)
 
           with open(PLAN_PATH, encoding="utf-8") as fp:
               files = json.load(fp)
@@ -381,9 +381,6 @@ jobs:
           batches = []
           cur, cur_bytes = [], 0
           for f in files:
-              if AUTH_TYPE == "free_webdav":
-                  batches.append([f])
-                  continue
               sz = max(0, int(f.get("size") or 0))
               if cur and cur_bytes + sz > BATCH_MAX_BYTES:
                   batches.append(cur)
@@ -448,8 +445,9 @@ jobs:
 
               if AUTH_TYPE == "free_webdav":
                   common_flags = [
-                      "--transfers=8",
-                      "--multi-thread-streams=8",
+                      "--transfers=4",
+                      "--multi-thread-streams=32",
+                      "--multi-thread-chunk-size=8M",
                       "--multi-thread-cutoff=8M",
                       "--buffer-size=64M",
                       "--retries=5",
