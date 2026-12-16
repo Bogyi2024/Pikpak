@@ -553,11 +553,23 @@ jobs:
                       print(f"::warning::Missing file ID for {f['rel_path']}; downloading with rclone.")
                       download_rclone_batch([f])
                       continue
+                  def rclone_perm_delete(remote_path):
+                      res = subprocess.run([
+                          "rclone", "deletefile",
+                          "--pikpak-use-trash=false",
+                          f"pikpak:{remote_path}",
+                      ], env=rclone_env)
+                      if res.returncode == 0:
+                          print(f"Permanently deleted from PikPak via rclone: {remote_path}")
+                      else:
+                          print(f"::warning::rclone deletefile failed for {remote_path} (exit {res.returncode})")
+
                   try:
                       info = pikpak_api("GET", f"https://api-drive.mypikpak.com/drive/v1/files/{fid}?usage=FETCH")
                   except Exception as exc:
                       print(f"::warning::PikPak API fetch failed for {f['rel_path']} ({exc}); falling back to rclone.")
                       download_rclone_batch([f])
+                      rclone_perm_delete(f["remote_path"])
                       continue
                   dl_url = info.get("web_content_link") or ""
                   if not dl_url:
@@ -590,7 +602,8 @@ jobs:
                       pikpak_api("POST", "https://api-drive.mypikpak.com/drive/v1/files:delete", {"ids": [fid]})
                       print(f"Permanently deleted from PikPak after getting link: {f['rel_path']}")
                   except Exception as exc:
-                      print(f"::warning::Permanent delete failed for {f['rel_path']}: {exc}")
+                      print(f"::warning::Direct API delete failed ({exc}); using rclone deletefile...")
+                      rclone_perm_delete(f["remote_path"])
 
               for rel_path, proc in procs:
                   rc = proc.wait()
