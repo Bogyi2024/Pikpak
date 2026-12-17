@@ -507,11 +507,13 @@ jobs:
                       subprocess.run([
                           "aria2c",
                           f"--input-file={aria_input}",
-                          "--max-concurrent-downloads=4",
-                          "--max-connection-per-server=16",
-                          "--split=16",
+                          "--max-concurrent-downloads=2",
+                          "--max-connection-per-server=8",
+                          "--split=8",
                           "--min-split-size=1M",
                           "--file-allocation=none",
+                          "--max-tries=10",
+                          "--retry-wait=5",
                           "--header=Referer: https://mypikpak.com",
                       ], check=True)
               finally:
