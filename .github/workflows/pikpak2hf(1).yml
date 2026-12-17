@@ -1,0 +1,696 @@
+name: PikPak (PAT, VIP WebDAV, or Free Account) -> HuggingFace
+
+on:
+  workflow_dispatch:
+    inputs:
+      delete_after_link:
+        description: "Permanently delete from PikPak right after getting download link (free_webdav)"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      folder_mode:
+        description: "Folder structure on Hugging Face (relative = subfolders inside target only, full = keep target & parent folders)"
+        required: false
+        default: "relative"
+        type: choice
+        options:
+          - "relative"
+          - "full"
+      auth_type:
+        description: "Authentication method"
+        required: true
+        default: "webdav"
+        type: choice
+        options:
+          - pat
+          - webdav
+          - free_webdav
+
+      # PAT auth
+      pikpak_pat:
+        description: "PikPak Personal Access Token (when auth_type = pat)"
+        required: false
+        type: string
+
+      # WebDAV / Free Account auth
+      webdav_url:
+        description: "PikPak WebDAV URL (when auth_type = webdav)"
+        required: false
+        default: "https://dav.pikpak.ai"
+        type: string
+      webdav_user:
+        description: "PikPak WebDAV Username or Free Account Email"
+        required: false
+        type: string
+      webdav_pass:
+        description: "PikPak WebDAV Password or Free Account Password"
+        required: false
+        type: string
+      webdav_path:
+        description: "PikPak file/folder path(s), one per line"
+        required: false
+        default: "/"
+        type: string
+
+      # Hugging Face
+      hf_token:
+        description: "Hugging Face Token"
+        required: true
+        type: string
+      repo_id:
+        description: "Hugging Face Repo ID (e.g. username/reponame)"
+        required: true
+        type: string
+      repo_type:
+        description: "Hugging Face Repo Type"
+        required: true
+        default: "model"
+        type: choice
+        options:
+          - model
+          - dataset
+          - space
+          - bucket
+
+jobs:
+  transfer:
+    runs-on: ${{ github.event.inputs.auth_type == 'free_webdav' && 'ubuntu-latest' || 'windows-latest' }}
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+      HF_XET_HIGH_PERFORMANCE: "1"
+      MSYS_NO_PATHCONV: "1"
+      MSYS2_ARG_CONV_EXCL: "*"
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Create working directories
+        run: |
+          mkdir -p "$RUNNER_TEMP/pikpak_batch"
+          mkdir -p "$RUNNER_TEMP/meta"
+
+      - name: Mask sensitive inputs
+        run: |
+          cat << 'EOF' > "$RUNNER_TEMP/mask_inputs.py"
+          import json, os
+
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+              inputs = json.load(f).get("inputs", {})
+
+          for key in ("pikpak_pat", "webdav_user", "webdav_pass", "hf_token"):
+              value = inputs.get(key, "")
+              if not value:
+                  continue
+              value = str(value)
+              escaped = value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::add-mask::{escaped}", flush=True)
+          EOF
+          python3 "$RUNNER_TEMP/mask_inputs.py" || python "$RUNNER_TEMP/mask_inputs.py"
+
+      - name: Validate inputs
+        env:
+          AUTH_TYPE:   ${{ github.event.inputs.auth_type || 'webdav' }}
+          PIKPAK_PAT:  ${{ github.event.inputs.pikpak_pat }}
+          WEBDAV_URL:  ${{ github.event.inputs.webdav_url }}
+          WEBDAV_USER: ${{ github.event.inputs.webdav_user || secrets.PIKPAK_WEBDAV_USER }}
+          WEBDAV_PASS: ${{ github.event.inputs.webdav_pass || secrets.PIKPAK_WEBDAV_PASS }}
+          HF_TOKEN:    ${{ github.event.inputs.hf_token }}
+          REPO_ID:     ${{ github.event.inputs.repo_id }}
+        run: |
+          cat << 'EOF' > "$RUNNER_TEMP/validate.py"
+          import os, sys
+
+          auth = os.environ.get("AUTH_TYPE", "webdav").strip().lower()
+          errors = []
+          if auth == "webdav":
+              if not os.environ.get("WEBDAV_URL", "").strip():
+                  errors.append("'webdav_url' is required when auth_type = webdav")
+              if not os.environ.get("WEBDAV_USER", "").strip() or not os.environ.get("WEBDAV_PASS", ""):
+                  errors.append("provide 'webdav_user'/'webdav_pass' or set PIKPAK_WEBDAV_USER/PIKPAK_WEBDAV_PASS secrets")
+          elif auth == "free_webdav":
+              if not os.environ.get("WEBDAV_USER", "").strip() or not os.environ.get("WEBDAV_PASS", ""):
+                  errors.append("PikPak email ('webdav_user') and password ('webdav_pass') are required for free_webdav")
+          elif auth == "pat":
+              if not os.environ.get("PIKPAK_PAT", "").strip():
+                  errors.append("'pikpak_pat' is required when auth_type = pat")
+          else:
+              errors.append(f"Unknown auth_type: {auth!r}")
+
+          if not os.environ.get("HF_TOKEN", "").strip():
+              errors.append("'hf_token' is required")
+          if not os.environ.get("REPO_ID", "").strip():
+              errors.append("'repo_id' is required")
+
+          if errors:
+              print("\n".join(errors))
+              sys.exit(1)
+          print(f"Validation passed (auth_type: {auth})")
+          EOF
+          python3 "$RUNNER_TEMP/validate.py" || python "$RUNNER_TEMP/validate.py"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies (PAT)
+        if: ${{ github.event.inputs.auth_type == 'pat' }}
+        run: |
+          python -m pip install --upgrade pip
+          pip install -U "pikpakapi==0.1.11" huggingface_hub
+          choco install aria2 -y --no-progress
+
+      - name: Install dependencies (VIP WebDAV)
+        if: ${{ (github.event.inputs.auth_type || 'webdav') == 'webdav' }}
+        run: |
+          python -m pip install --upgrade pip
+          pip install -U huggingface_hub
+          choco install rclone -y --no-progress
+
+      - name: Install dependencies (Free Account via rclone PikPak)
+        if: ${{ github.event.inputs.auth_type == 'free_webdav' }}
+        env:
+          PIKPAK_USER: ${{ github.event.inputs.webdav_user }}
+          PIKPAK_PASS: ${{ github.event.inputs.webdav_pass }}
+        run: |
+          python3 -m pip install --upgrade pip
+          pip install -U huggingface_hub
+          if [ "${{ github.event.inputs.delete_after_link || 'false' }}" = "true" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq aria2
+          fi
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+          rclone config create pikpak pikpak user="$PIKPAK_USER" pass="$PIKPAK_PASS" >/dev/null
+
+      - name: Check HF existing files & build transfer batches
+        env:
+          AUTH_TYPE:   ${{ github.event.inputs.auth_type || 'webdav' }}
+          PIKPAK_PAT:  ${{ github.event.inputs.pikpak_pat }}
+          WEBDAV_URL:  ${{ github.event.inputs.webdav_url || 'https://dav.pikpak.ai' }}
+          WEBDAV_USER: ${{ github.event.inputs.webdav_user || secrets.PIKPAK_WEBDAV_USER }}
+          WEBDAV_PASS: ${{ github.event.inputs.webdav_pass || secrets.PIKPAK_WEBDAV_PASS }}
+          TARGET_PATH: ${{ github.event.inputs.webdav_path || '/' }}
+          FOLDER_MODE: ${{ github.event.inputs.folder_mode || 'relative' }}
+          HF_TOKEN:    ${{ github.event.inputs.hf_token }}
+          REPO_ID:     ${{ github.event.inputs.repo_id }}
+          REPO_TYPE:   ${{ github.event.inputs.repo_type || 'model' }}
+        run: |
+          cat << 'EOF' > "$RUNNER_TEMP/plan_transfer.py"
+          import asyncio, json, os, subprocess
+          from pathlib import PurePosixPath
+          from huggingface_hub import HfApi
+
+          RUNNER_TEMP = os.environ.get("RUNNER_TEMP", ".")
+          PLAN_PATH = os.path.join(RUNNER_TEMP, "meta", "plan.json")
+          AUTH_TYPE = os.environ.get("AUTH_TYPE", "webdav").strip().lower()
+          HF_TOKEN = os.environ["HF_TOKEN"].strip()
+          REPO_ID = os.environ["REPO_ID"].strip()
+          REPO_TYPE = os.environ.get("REPO_TYPE", "model").strip().lower()
+          FOLDER_MODE = os.environ.get("FOLDER_MODE", "relative").strip().lower()
+          os.environ["HF_TOKEN"] = HF_TOKEN
+
+          def fetch_existing_hf_files():
+              existing = set()
+              api = HfApi(token=HF_TOKEN)
+              try:
+                  if REPO_TYPE == "bucket":
+                      from huggingface_hub import list_bucket_tree
+                      for item in list_bucket_tree(REPO_ID, recursive=True, token=HF_TOKEN):
+                          if getattr(item, "type", "") == "file" and getattr(item, "path", ""):
+                              existing.add(str(item.path).lstrip("/"))
+                  else:
+                      for path in api.list_repo_files(repo_id=REPO_ID, repo_type=REPO_TYPE, token=HF_TOKEN):
+                          existing.add(str(path).lstrip("/"))
+                  print(f"Found {len(existing)} existing file(s) on HF ({REPO_TYPE}: {REPO_ID}).")
+              except Exception as exc:
+                  print(f"HF repo/bucket not yet populated or could not be listed ({exc}); treating as empty.")
+              return existing
+
+          def build_rclone_env():
+              env = os.environ.copy()
+              if AUTH_TYPE == "free_webdav":
+                  # Use [pikpak] remote (with OAuth token) created in rclone.conf
+                  return env
+              user = os.environ.get("WEBDAV_USER", "").strip()
+              pw = os.environ.get("WEBDAV_PASS", "")
+              obscured = subprocess.check_output(["rclone", "obscure", pw], text=True).strip()
+              env.update({
+                  "RCLONE_CONFIG_PIKPAK_TYPE": "webdav",
+                  "RCLONE_CONFIG_PIKPAK_URL": os.environ.get("WEBDAV_URL", "https://dav.pikpak.ai").strip(),
+                  "RCLONE_CONFIG_PIKPAK_VENDOR": "other",
+                  "RCLONE_CONFIG_PIKPAK_USER": user,
+                  "RCLONE_CONFIG_PIKPAK_PASS": obscured,
+              })
+              return env
+
+          def list_rclone_files():
+              raw_targets = ""
+              evt_path = os.environ.get("GITHUB_EVENT_PATH", "")
+              if evt_path and os.path.isfile(evt_path):
+                  with open(evt_path, encoding="utf-8") as _ef:
+                      raw_targets = str(json.load(_ef).get("inputs", {}).get("webdav_path") or "")
+              raw_targets = raw_targets.strip() or os.environ.get("TARGET_PATH", "/").strip() or "/"
+              targets = [line.strip() for line in raw_targets.splitlines() if line.strip()] or ["/"]
+
+              env = build_rclone_env()
+              files = []
+              seen_remote = set()
+              for target in targets:
+                  if not target.startswith("/"):
+                      target = "/" + target
+                  raw = subprocess.check_output(
+                      ["rclone", "lsjson", f"pikpak:{target}", "--recursive", "--files-only"],
+                      env=env,
+                      text=True,
+                  )
+                  entries = json.loads(raw or "[]")
+                  for entry in entries:
+                      if entry.get("IsDir"):
+                          continue
+                      rel = str(entry.get("Path") or entry.get("Name") or "").lstrip("/")
+                      if not rel:
+                          continue
+                      remote = target.rstrip("/") + "/" + rel if target != "/" else "/" + rel
+                      if len(entries) == 1 and target != "/" and PurePosixPath(target).name == rel:
+                          remote = target
+                      if remote in seen_remote:
+                          continue
+                      seen_remote.add(remote)
+                      is_single = len(entries) == 1 and target != "/" and PurePosixPath(target).name == rel
+                      hf_rel = remote.lstrip("/") if FOLDER_MODE == "full" else rel
+                      files.append({
+                          "id": str(entry.get("ID") or ""),
+                          "rel_path": hf_rel,
+                          "remote_path": remote,
+                          "target_root": "" if is_single else target,
+                          "size": int(entry.get("Size") or 0),
+                      })
+              return files
+
+          async def list_pat_files():
+              from pikpakapi import PikPakApi
+              pat = os.environ["PIKPAK_PAT"].strip()
+              client = PikPakApi(username="__pat__", password="__pat__")
+              client.access_token = pat
+              files = []
+
+              async def crawl(folder_id, rel_dir):
+                  token = None
+                  while True:
+                      res = await client.file_list(size=100, parent_id=folder_id, next_page_token=token)
+                      for item in res.get("files") or []:
+                          name = item["name"]
+                          rel = f"{rel_dir}/{name}".lstrip("/")
+                          if item["kind"].endswith("folder"):
+                              await crawl(item["id"], rel)
+                          else:
+                              files.append({
+                                  "rel_path": rel,
+                                  "file_id": item["id"],
+                                  "size": int(item.get("size") or 0),
+                              })
+                      token = res.get("next_page_token")
+                      if not token:
+                          break
+
+              try:
+                  await crawl(None, "")
+              finally:
+                  await client.httpx_client.aclose()
+              return files
+
+          existing = fetch_existing_hf_files()
+          if AUTH_TYPE in ("webdav", "free_webdav"):
+              all_files = list_rclone_files()
+          else:
+              all_files = asyncio.run(list_pat_files())
+              raw_targets = os.environ.get("TARGET_PATH", "/").strip()
+              targets = [t.strip().lstrip("/") for t in raw_targets.splitlines() if t.strip() and t.strip() != "/"]
+              if targets:
+                  filtered = []
+                  for f in all_files:
+                      matched_target = next((t for t in targets if f["rel_path"] == t or f["rel_path"].startswith(t.rstrip("/") + "/")), None)
+                      if not matched_target:
+                          continue
+                      if FOLDER_MODE == "relative":
+                          prefix = matched_target.rstrip("/") + "/"
+                          if f["rel_path"].startswith(prefix):
+                              f["rel_path"] = f["rel_path"][len(prefix):]
+                          elif f["rel_path"] == matched_target:
+                              f["rel_path"] = PurePosixPath(f["rel_path"]).name
+                      filtered.append(f)
+                  all_files = filtered
+
+          to_transfer = []
+          skipped = 0
+          for f in all_files:
+              if f["rel_path"] in existing:
+                  skipped += 1
+                  print(f"[SKIP] Already on HF: {f['rel_path']}")
+              else:
+                  to_transfer.append(f)
+
+          total_gb = sum(f["size"] for f in to_transfer) / (1024 ** 3)
+          print(f"\nSummary: {len(all_files)} total, {skipped} skipped (already on HF), {len(to_transfer)} queued ({total_gb:.2f} GB).")
+          with open(PLAN_PATH, "w", encoding="utf-8") as fp:
+              json.dump(to_transfer, fp, indent=2)
+          EOF
+          python3 "$RUNNER_TEMP/plan_transfer.py" || python "$RUNNER_TEMP/plan_transfer.py"
+
+      - name: Batched Download -> Upload to HF -> Delete Local (Unlimited Size)
+        env:
+          AUTH_TYPE:         ${{ github.event.inputs.auth_type || 'webdav' }}
+          DELETE_AFTER_LINK: ${{ github.event.inputs.delete_after_link || 'false' }}
+          FOLDER_MODE:       ${{ github.event.inputs.folder_mode || 'relative' }}
+          PIKPAK_PAT:  ${{ github.event.inputs.pikpak_pat }}
+          WEBDAV_URL:  ${{ github.event.inputs.webdav_url || 'https://dav.pikpak.ai' }}
+          WEBDAV_USER: ${{ github.event.inputs.webdav_user || secrets.PIKPAK_WEBDAV_USER }}
+          WEBDAV_PASS: ${{ github.event.inputs.webdav_pass || secrets.PIKPAK_WEBDAV_PASS }}
+          HF_TOKEN:    ${{ github.event.inputs.hf_token }}
+          REPO_ID:     ${{ github.event.inputs.repo_id }}
+          REPO_TYPE:   ${{ github.event.inputs.repo_type || 'model' }}
+        run: |
+          cat << 'EOF' > "$RUNNER_TEMP/run_batches.py"
+          import asyncio, json, os, shutil, subprocess, sys
+          from pathlib import Path
+          from huggingface_hub import HfApi
+
+          RUNNER_TEMP = os.environ.get("RUNNER_TEMP", ".")
+          PLAN_PATH = os.path.join(RUNNER_TEMP, "meta", "plan.json")
+          BATCH_DIR = Path(os.path.join(RUNNER_TEMP, "pikpak_batch"))
+          AUTH_TYPE = os.environ.get("AUTH_TYPE", "webdav").strip().lower()
+          DELETE_AFTER_LINK = os.environ.get("DELETE_AFTER_LINK", "false").strip().lower() == "true"
+          FOLDER_MODE = os.environ.get("FOLDER_MODE", "relative").strip().lower()
+          HF_TOKEN = os.environ["HF_TOKEN"].strip()
+          REPO_ID = os.environ["REPO_ID"].strip()
+          REPO_TYPE = os.environ.get("REPO_TYPE", "model").strip().lower()
+          os.environ["HF_TOKEN"] = HF_TOKEN
+
+          # Ubuntu runner has ~14 GB free disk; cap free_webdav batches at 8 GB (single >8 GB file gets its own batch)
+          BATCH_MAX_BYTES = (8 if AUTH_TYPE == "free_webdav" else 50) * (1024 ** 3)
+
+          with open(PLAN_PATH, encoding="utf-8") as fp:
+              files = json.load(fp)
+
+          if not files:
+              print("Nothing to download - all files already exist on Hugging Face.")
+              sys.exit(0)
+
+          api = HfApi(token=HF_TOKEN)
+          if REPO_TYPE == "bucket":
+              from huggingface_hub import create_bucket, batch_bucket_files
+              create_bucket(REPO_ID, token=HF_TOKEN, exist_ok=True)
+          else:
+              api.create_repo(repo_id=REPO_ID, repo_type=REPO_TYPE, token=HF_TOKEN, exist_ok=True)
+
+          batches = []
+          cur, cur_bytes = [], 0
+          for f in files:
+              sz = max(0, int(f.get("size") or 0))
+              if cur and cur_bytes + sz > BATCH_MAX_BYTES:
+                  batches.append(cur)
+                  cur, cur_bytes = [], 0
+              cur.append(f)
+              cur_bytes += sz
+          if cur:
+              batches.append(cur)
+
+          print(f"Processing {len(files)} file(s) across {len(batches)} batch(es)...")
+
+          rclone_env = None
+          if AUTH_TYPE == "free_webdav":
+              rclone_env = os.environ.copy()
+          elif AUTH_TYPE == "webdav":
+              user = os.environ.get("WEBDAV_USER", "").strip()
+              pw = os.environ.get("WEBDAV_PASS", "")
+              obscured = subprocess.check_output(["rclone", "obscure", pw], text=True).strip()
+              rclone_env = os.environ.copy()
+              rclone_env.update({
+                  "RCLONE_CONFIG_PIKPAK_TYPE": "webdav",
+                  "RCLONE_CONFIG_PIKPAK_URL": os.environ.get("WEBDAV_URL", "https://dav.pikpak.ai").strip(),
+                  "RCLONE_CONFIG_PIKPAK_VENDOR": "other",
+                  "RCLONE_CONFIG_PIKPAK_USER": user,
+                  "RCLONE_CONFIG_PIKPAK_PASS": obscured,
+              })
+
+          async def download_pat_batch(batch):
+              from pikpakapi import PikPakApi
+              client = PikPakApi(username="__pat__", password="__pat__")
+              client.access_token = os.environ["PIKPAK_PAT"].strip()
+              LINK_CHUNK_SIZE = 10
+              LINK_CONCURRENCY = 2
+
+              async def fetch_link_with_retry(f, sem):
+                  async with sem:
+                      last_err = None
+                      for attempt in range(4):
+                          try:
+                              dl = await client.get_download_url(f["file_id"])
+                              url = dl["web_content_link"]
+                              print(f"::add-mask::{url}", flush=True)
+                              await asyncio.sleep(0.4)
+                              return f, url
+                          except Exception as exc:
+                              last_err = exc
+                              wait_s = 2.0 * (attempt + 1)
+                              print(f"::warning::get_download_url retry {attempt + 1}/4 for {f['rel_path']} ({exc}); waiting {wait_s:.0f}s", flush=True)
+                              await asyncio.sleep(wait_s)
+                      raise last_err
+
+              try:
+                  sem = asyncio.Semaphore(LINK_CONCURRENCY)
+                  for i in range(0, len(batch), LINK_CHUNK_SIZE):
+                      chunk = batch[i:i + LINK_CHUNK_SIZE]
+                      print(f"Fetching download links for {len(chunk)} file(s) ({i + 1}-{i + len(chunk)}/{len(batch)})...", flush=True)
+                      pairs = await asyncio.gather(*(fetch_link_with_retry(f, sem) for f in chunk))
+
+                      input_lines = []
+                      for f, url in pairs:
+                          dest_path = BATCH_DIR / f["rel_path"]
+                          dest_path.parent.mkdir(parents=True, exist_ok=True)
+                          input_lines.append(url)
+                          input_lines.append(f"  dir={dest_path.parent}")
+                          input_lines.append(f"  out={dest_path.name}")
+
+                      aria_input = Path(RUNNER_TEMP) / "meta" / "aria2_input.txt"
+                      aria_input.write_text("\n".join(input_lines) + "\n", encoding="utf-8")
+                      subprocess.run([
+                          "aria2c",
+                          f"--input-file={aria_input}",
+                          "--max-concurrent-downloads=4",
+                          "--max-connection-per-server=16",
+                          "--split=16",
+                          "--min-split-size=1M",
+                          "--file-allocation=none",
+                          "--header=Referer: https://mypikpak.com",
+                      ], check=True)
+              finally:
+                  await client.httpx_client.aclose()
+
+          def download_rclone_batch(batch):
+              by_root = {}
+              singles = []
+              for f in batch:
+                  root = f.get("target_root") or ""
+                  if root:
+                      by_root.setdefault(root, []).append(f)
+                  else:
+                      singles.append(f)
+
+              if AUTH_TYPE == "free_webdav":
+                  common_flags = [
+                      "--disable", "NoMultiThreading",
+                      "--transfers=4",
+                      "--multi-thread-streams=32",
+                      "--multi-thread-chunk-size=8M",
+                      "--multi-thread-cutoff=8M",
+                      "--buffer-size=64M",
+                      "--retries=5",
+                      "--low-level-retries=10",
+                      "--stats=5s",
+                      "-v",
+                  ]
+              else:
+                  common_flags = [
+                      "--multi-thread-streams=16",
+                      "--multi-thread-cutoff=8M",
+                      "--transfers=4",
+                      "--buffer-size=64M",
+                      "--retries=5",
+                      "--low-level-retries=10",
+                      "--stats=5s",
+                      "-v",
+                  ]
+
+              for root, items in by_root.items():
+                  list_file = Path(RUNNER_TEMP) / "meta" / "batch_files.txt"
+                  list_file.write_text("\n".join("/" + it["remote_path"].removeprefix(root).lstrip("/") for it in items) + "\n", encoding="utf-8")
+                  dest_dir = (BATCH_DIR / root.lstrip("/")) if (FOLDER_MODE == "full" and root.strip("/")) else BATCH_DIR
+                  dest_dir.mkdir(parents=True, exist_ok=True)
+                  res = subprocess.run([
+                      "rclone", "copy",
+                      f"pikpak:{root}",
+                      str(dest_dir),
+                      "--files-from-raw", str(list_file),
+                      *common_flags,
+                  ], env=rclone_env)
+                  if res.returncode != 0:
+                      print(f"::warning::rclone copy for {root} exited with {res.returncode}; uploading any downloaded files in this batch.")
+
+              for f in singles:
+                  dest_path = BATCH_DIR / f["rel_path"]
+                  dest_path.parent.mkdir(parents=True, exist_ok=True)
+                  res = subprocess.run([
+                      "rclone", "copyto",
+                      f"pikpak:{f['remote_path']}",
+                      str(dest_path),
+                      *common_flags,
+                  ], env=rclone_env)
+                  if res.returncode != 0:
+                      print(f"::warning::rclone copyto failed for {f['remote_path']} (exit {res.returncode}); skipping.")
+
+          def download_free_and_delete_after_link(batch):
+              import threading, time
+
+              delete_lock = threading.Lock()
+              deleted_paths = set()
+
+              def rclone_perm_delete(remote_path):
+                  with delete_lock:
+                      if remote_path in deleted_paths:
+                          return
+                      res = subprocess.run([
+                          "rclone", "deletefile",
+                          "--pikpak-use-trash=false",
+                          f"pikpak:{remote_path}",
+                      ], env=rclone_env)
+                      if res.returncode == 0:
+                          deleted_paths.add(remote_path)
+                          print(f"Permanently deleted from PikPak: {remote_path}", flush=True)
+                      else:
+                          print(f"::warning::rclone deletefile failed for {remote_path} (exit {res.returncode})", flush=True)
+
+              def downloaded_bytes(dest_path):
+                  total = 0
+                  if dest_path.is_file():
+                      total += dest_path.stat().st_size
+                  for part in dest_path.parent.glob(dest_path.name + ".*partial*"):
+                      if part.is_file():
+                          total += part.stat().st_size
+                  return total
+
+              # Single rclone copy process prevents OAuth token refresh races in rclone.conf!
+              # Use --transfers=4 for parallel downloads inside ONE process.
+              common_flags = [
+                  "--disable", "NoMultiThreading",
+                  "--transfers=4",
+                  "--multi-thread-streams=12",
+                  "--multi-thread-chunk-size=8M",
+                  "--multi-thread-cutoff=8M",
+                  "--buffer-size=32M",
+                  "--retries=5",
+                  "--low-level-retries=10",
+                  "--stats=10s",
+                  "-v",
+              ]
+
+              by_root = {}
+              singles = []
+              for f in batch:
+                  root = f.get("target_root") or ""
+                  if root:
+                      by_root.setdefault(root, []).append(f)
+                  else:
+                      singles.append(f)
+
+              stop_evt = threading.Event()
+              def watcher():
+                  while not stop_evt.is_set():
+                      for f in batch:
+                          if f["remote_path"] in deleted_paths:
+                              continue
+                          dest_path = BATCH_DIR / f["rel_path"]
+                          if downloaded_bytes(dest_path) >= 1024 * 1024:
+                              rclone_perm_delete(f["remote_path"])
+                      stop_evt.wait(1.5)
+
+              wt = threading.Thread(target=watcher, daemon=True)
+              wt.start()
+              try:
+                  for root, items in by_root.items():
+                      list_file = Path(RUNNER_TEMP) / "meta" / "batch_files.txt"
+                      list_file.write_text("\n".join("/" + it["remote_path"].removeprefix(root).lstrip("/") for it in items) + "\n", encoding="utf-8")
+                      dest_dir = (BATCH_DIR / root.lstrip("/")) if (FOLDER_MODE == "full" and root.strip("/")) else BATCH_DIR
+                      dest_dir.mkdir(parents=True, exist_ok=True)
+                      res = subprocess.run([
+                          "rclone", "copy",
+                          f"pikpak:{root}",
+                          str(dest_dir),
+                          "--files-from-raw", str(list_file),
+                          *common_flags,
+                      ], env=rclone_env)
+                      if res.returncode != 0:
+                          print(f"::warning::rclone copy for {root} exited with {res.returncode}; uploading any downloaded files.", flush=True)
+
+                  for f in singles:
+                      dest_path = BATCH_DIR / f["rel_path"]
+                      dest_path.parent.mkdir(parents=True, exist_ok=True)
+                      res = subprocess.run([
+                          "rclone", "copyto",
+                          f"pikpak:{f['remote_path']}",
+                          str(dest_path),
+                          *common_flags,
+                      ], env=rclone_env)
+                      if res.returncode != 0:
+                          print(f"::warning::rclone copyto failed for {f['remote_path']} (exit {res.returncode}); skipping.", flush=True)
+              finally:
+                  stop_evt.set()
+                  wt.join(timeout=5)
+
+              # Clean up any file that completed downloading cleanly before watcher saw 1 MB
+              for f in batch:
+                  dest_path = BATCH_DIR / f["rel_path"]
+                  if f["remote_path"] not in deleted_paths and dest_path.is_file() and dest_path.stat().st_size > 0:
+                      rclone_perm_delete(f["remote_path"])
+
+          def upload_batch(batch):
+              if REPO_TYPE == "bucket":
+                  adds = []
+                  for f in batch:
+                      local_file = BATCH_DIR / f["rel_path"]
+                      if local_file.is_file():
+                          adds.append((str(local_file), f["rel_path"]))
+                  if adds:
+                      batch_bucket_files(REPO_ID, add=adds, token=HF_TOKEN)
+              else:
+                  api.upload_folder(
+                      folder_path=str(BATCH_DIR),
+                      repo_id=REPO_ID,
+                      repo_type=REPO_TYPE,
+                      token=HF_TOKEN,
+                  )
+
+          for idx, batch in enumerate(batches, 1):
+              batch_gb = sum(int(f.get("size") or 0) for f in batch) / (1024 ** 3)
+              print(f"\n=== Batch {idx}/{len(batches)}: {len(batch)} file(s), {batch_gb:.2f} GB ===")
+              shutil.rmtree(BATCH_DIR, ignore_errors=True)
+              BATCH_DIR.mkdir(parents=True, exist_ok=True)
+
+              if AUTH_TYPE == "free_webdav" and DELETE_AFTER_LINK:
+                  download_free_and_delete_after_link(batch)
+              elif AUTH_TYPE in ("webdav", "free_webdav"):
+                  download_rclone_batch(batch)
+              else:
+                  asyncio.run(download_pat_batch(batch))
+
+              upload_batch(batch)
+              print(f"Batch {idx}/{len(batches)} uploaded to HF. Deleting local batch files...")
+              shutil.rmtree(BATCH_DIR, ignore_errors=True)
+
+          print(f"\nAll {len(batches)} batch(es) completed!")
+          EOF
+          python3 "$RUNNER_TEMP/run_batches.py" || python "$RUNNER_TEMP/run_batches.py"
