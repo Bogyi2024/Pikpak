@@ -11,6 +11,14 @@ on:
         options:
           - "false"
           - "true"
+      folder_mode:
+        description: "Folder structure on Hugging Face (relative = subfolders inside target only, full = keep target & parent folders)"
+        required: false
+        default: "relative"
+        type: choice
+        options:
+          - "relative"
+          - "full"
       auth_type:
         description: "Authentication method"
         required: true
@@ -186,6 +194,7 @@ jobs:
           WEBDAV_USER: ${{ github.event.inputs.webdav_user || secrets.PIKPAK_WEBDAV_USER }}
           WEBDAV_PASS: ${{ github.event.inputs.webdav_pass || secrets.PIKPAK_WEBDAV_PASS }}
           TARGET_PATH: ${{ github.event.inputs.webdav_path || '/' }}
+          FOLDER_MODE: ${{ github.event.inputs.folder_mode || 'relative' }}
           HF_TOKEN:    ${{ github.event.inputs.hf_token }}
           REPO_ID:     ${{ github.event.inputs.repo_id }}
           REPO_TYPE:   ${{ github.event.inputs.repo_type || 'model' }}
@@ -201,6 +210,7 @@ jobs:
           HF_TOKEN = os.environ["HF_TOKEN"].strip()
           REPO_ID = os.environ["REPO_ID"].strip()
           REPO_TYPE = os.environ.get("REPO_TYPE", "model").strip().lower()
+          FOLDER_MODE = os.environ.get("FOLDER_MODE", "relative").strip().lower()
           os.environ["HF_TOKEN"] = HF_TOKEN
 
           def fetch_existing_hf_files():
@@ -271,9 +281,10 @@ jobs:
                           continue
                       seen_remote.add(remote)
                       is_single = len(entries) == 1 and target != "/" and PurePosixPath(target).name == rel
+                      hf_rel = remote.lstrip("/") if FOLDER_MODE == "full" else rel
                       files.append({
                           "id": str(entry.get("ID") or ""),
-                          "rel_path": rel,
+                          "rel_path": hf_rel,
                           "remote_path": remote,
                           "target_root": "" if is_single else target,
                           "size": int(entry.get("Size") or 0),
@@ -320,10 +331,19 @@ jobs:
               raw_targets = os.environ.get("TARGET_PATH", "/").strip()
               targets = [t.strip().lstrip("/") for t in raw_targets.splitlines() if t.strip() and t.strip() != "/"]
               if targets:
-                  all_files = [
-                      f for f in all_files
-                      if any(f["rel_path"] == t or f["rel_path"].startswith(t.rstrip("/") + "/") for t in targets)
-                  ]
+                  filtered = []
+                  for f in all_files:
+                      matched_target = next((t for t in targets if f["rel_path"] == t or f["rel_path"].startswith(t.rstrip("/") + "/")), None)
+                      if not matched_target:
+                          continue
+                      if FOLDER_MODE == "relative":
+                          prefix = matched_target.rstrip("/") + "/"
+                          if f["rel_path"].startswith(prefix):
+                              f["rel_path"] = f["rel_path"][len(prefix):]
+                          elif f["rel_path"] == matched_target:
+                              f["rel_path"] = PurePosixPath(f["rel_path"]).name
+                      filtered.append(f)
+                  all_files = filtered
 
           to_transfer = []
           skipped = 0
@@ -454,13 +474,13 @@ jobs:
                   common_flags = [
                       "--disable", "NoMultiThreading",
                       "--transfers=4",
-                      "--multi-thread-streams=32",
+                      "--multi-thread-streams=12",
                       "--multi-thread-chunk-size=8M",
                       "--multi-thread-cutoff=8M",
-                      "--buffer-size=64M",
+                      "--buffer-size=32M",
                       "--retries=5",
                       "--low-level-retries=10",
-                      "--stats=5s",
+                      "--stats=10s",
                       "-v",
                   ]
               else:
@@ -477,7 +497,7 @@ jobs:
 
               for root, items in by_root.items():
                   list_file = Path(RUNNER_TEMP) / "meta" / "batch_files.txt"
-                  list_file.write_text("\n".join("/" + it["rel_path"].lstrip("/") for it in items) + "\n", encoding="utf-8")
+                  list_file.write_text("\n".join("/" + it["remote_path"].removeprefix(root).lstrip("/") for it in items) + "\n", encoding="utf-8")
                   res = subprocess.run([
                       "rclone", "copy",
                       f"pikpak:{root}",
@@ -501,21 +521,25 @@ jobs:
                       print(f"::warning::rclone copyto failed for {f['remote_path']} (exit {res.returncode}); skipping.")
 
           def download_free_and_delete_after_link(batch):
-              import time
-              from concurrent.futures import ThreadPoolExecutor, as_completed
+              import threading, time
 
-              max_workers = 5
+              delete_lock = threading.Lock()
+              deleted_paths = set()
 
               def rclone_perm_delete(remote_path):
-                  res = subprocess.run([
-                      "rclone", "deletefile",
-                      "--pikpak-use-trash=false",
-                      f"pikpak:{remote_path}",
-                  ], env=rclone_env)
-                  if res.returncode == 0:
-                      print(f"Permanently deleted from PikPak: {remote_path}", flush=True)
-                  else:
-                      print(f"::warning::rclone deletefile failed for {remote_path} (exit {res.returncode})", flush=True)
+                  with delete_lock:
+                      if remote_path in deleted_paths:
+                          return
+                      res = subprocess.run([
+                          "rclone", "deletefile",
+                          "--pikpak-use-trash=false",
+                          f"pikpak:{remote_path}",
+                      ], env=rclone_env)
+                      if res.returncode == 0:
+                          deleted_paths.add(remote_path)
+                          print(f"Permanently deleted from PikPak: {remote_path}", flush=True)
+                      else:
+                          print(f"::warning::rclone deletefile failed for {remote_path} (exit {res.returncode})", flush=True)
 
               def downloaded_bytes(dest_path):
                   total = 0
@@ -526,60 +550,77 @@ jobs:
                           total += part.stat().st_size
                   return total
 
+              # Single rclone copy process prevents OAuth token refresh races in rclone.conf!
+              # Use --transfers=4 for parallel downloads inside ONE process.
               common_flags = [
                   "--disable", "NoMultiThreading",
-                  "--transfers=1",
-                  "--multi-thread-streams=10",
+                  "--transfers=4",
+                  "--multi-thread-streams=12",
                   "--multi-thread-chunk-size=8M",
                   "--multi-thread-cutoff=8M",
-                  "--buffer-size=24M",
+                  "--buffer-size=32M",
                   "--retries=5",
                   "--low-level-retries=10",
                   "--stats=10s",
                   "-v",
               ]
 
-              def download_one(f):
+              by_root = {}
+              singles = []
+              for f in batch:
+                  root = f.get("target_root") or ""
+                  if root:
+                      by_root.setdefault(root, []).append(f)
+                  else:
+                      singles.append(f)
+
+              stop_evt = threading.Event()
+              def watcher():
+                  while not stop_evt.is_set():
+                      for f in batch:
+                          if f["remote_path"] in deleted_paths:
+                              continue
+                          dest_path = BATCH_DIR / f["rel_path"]
+                          if downloaded_bytes(dest_path) >= 1024 * 1024:
+                              rclone_perm_delete(f["remote_path"])
+                      stop_evt.wait(1.5)
+
+              wt = threading.Thread(target=watcher, daemon=True)
+              wt.start()
+              try:
+                  for root, items in by_root.items():
+                      list_file = Path(RUNNER_TEMP) / "meta" / "batch_files.txt"
+                      list_file.write_text("\n".join("/" + it["remote_path"].removeprefix(root).lstrip("/") for it in items) + "\n", encoding="utf-8")
+                      res = subprocess.run([
+                          "rclone", "copy",
+                          f"pikpak:{root}",
+                          str(BATCH_DIR),
+                          "--files-from-raw", str(list_file),
+                          *common_flags,
+                      ], env=rclone_env)
+                      if res.returncode != 0:
+                          print(f"::warning::rclone copy for {root} exited with {res.returncode}; uploading any downloaded files.", flush=True)
+
+                  for f in singles:
+                      dest_path = BATCH_DIR / f["rel_path"]
+                      dest_path.parent.mkdir(parents=True, exist_ok=True)
+                      res = subprocess.run([
+                          "rclone", "copyto",
+                          f"pikpak:{f['remote_path']}",
+                          str(dest_path),
+                          *common_flags,
+                      ], env=rclone_env)
+                      if res.returncode != 0:
+                          print(f"::warning::rclone copyto failed for {f['remote_path']} (exit {res.returncode}); skipping.", flush=True)
+              finally:
+                  stop_evt.set()
+                  wt.join(timeout=5)
+
+              # Clean up any file that completed downloading cleanly before watcher saw 1 MB
+              for f in batch:
                   dest_path = BATCH_DIR / f["rel_path"]
-                  dest_path.parent.mkdir(parents=True, exist_ok=True)
-                  proc = subprocess.Popen([
-                      "rclone", "copyto",
-                      f"pikpak:{f['remote_path']}",
-                      str(dest_path),
-                      *common_flags,
-                  ], env=rclone_env)
-
-                  deleted = False
-                  for _ in range(45):
-                      if proc.poll() is not None:
-                          break
-                      if downloaded_bytes(dest_path) >= 1024 * 1024:
-                          rclone_perm_delete(f["remote_path"])
-                          deleted = True
-                          break
-                      time.sleep(1)
-
-                  rc = proc.wait()
-                  if rc != 0 or not dest_path.is_file() or dest_path.stat().st_size == 0:
-                      raise RuntimeError(f"rclone copyto failed (exit {rc}) for {f['rel_path']}")
-                  if not deleted:
+                  if f["remote_path"] not in deleted_paths and dest_path.is_file() and dest_path.stat().st_size > 0:
                       rclone_perm_delete(f["remote_path"])
-                  return f["rel_path"]
-
-              workers = min(max_workers, len(batch))
-              print(f"Downloading {len(batch)} file(s) with {workers} parallel worker(s) (10 streams/file)...", flush=True)
-              errors = []
-              with ThreadPoolExecutor(max_workers=workers) as ex:
-                  futures = {ex.submit(download_one, f): f for f in batch}
-                  for fut in as_completed(futures):
-                      f = futures[fut]
-                      try:
-                          fut.result()
-                      except Exception as exc:
-                          print(f"::error::{exc}", flush=True)
-                          errors.append(str(exc))
-              if errors:
-                  raise RuntimeError(f"{len(errors)} file(s) failed in batch: " + "; ".join(errors[:5]))
 
           def upload_batch(batch):
               if REPO_TYPE == "bucket":
