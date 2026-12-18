@@ -546,7 +546,7 @@ jobs:
                   common_flags = [
                       "--multi-thread-streams=16",
                       "--multi-thread-cutoff=8M",
-                      "--transfers=4",
+                      "--transfers=8",
                       "--buffer-size=64M",
                       "--retries=5",
                       "--low-level-retries=10",
