@@ -373,9 +373,9 @@ jobs:
           REPO_TYPE:   ${{ github.event.inputs.repo_type || 'model' }}
         run: |
           cat << 'EOF' > "$RUNNER_TEMP/run_batches.py"
-          import asyncio, json, os, shutil, subprocess, sys
+          import asyncio, hashlib, json, os, re, shutil, subprocess, sys
           from pathlib import Path
-          from huggingface_hub import HfApi
+          from huggingface_hub import CommitOperationAdd, HfApi
 
           RUNNER_TEMP = os.environ.get("RUNNER_TEMP", ".")
           PLAN_PATH = os.path.join(RUNNER_TEMP, "meta", "plan.json")
@@ -460,7 +460,46 @@ jobs:
               except Exception:
                   return ""
 
-          async def download_pat_batch(batch, delete_after_link=False):
+          def get_local_download_path(f, idx=0):
+              if f.get("_local_path"):
+                  return Path(f["_local_path"])
+              rel = f.get("rel_path") or f.get("file_id") or f"file_{idx}"
+              ext = Path(rel).suffix
+              if len(ext) > 16 or not re.match(r"^\.[A-Za-z0-9._-]+$", ext):
+                  ext = ""
+              digest = hashlib.sha1(rel.encode("utf-8", errors="replace")).hexdigest()[:10]
+              short_path = BATCH_DIR / f"__{idx:05d}_{digest}{ext}"
+              f["_local_path"] = str(short_path)
+              return short_path
+
+          def pat_perm_delete(file_ids, pat):
+              import urllib.request, urllib.error
+              ids = [str(fid).strip() for fid in file_ids if str(fid).strip()]
+              if not ids:
+                  return
+              try:
+                  req = urllib.request.Request(
+                      "https://api-drive.mypikpak.com/drive/v1/files:batchDelete",
+                      data=json.dumps({"ids": ids}).encode("utf-8"),
+                      headers={
+                          "Authorization": f"Bearer {pat}",
+                          "Content-Type": "application/json",
+                      },
+                      method="POST",
+                  )
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      if resp.status == 200:
+                          print(f"Permanently deleted {len(ids)} PAT file(s) from PikPak after successful HF upload.", flush=True)
+                      else:
+                          body = resp.read().decode("utf-8", errors="replace")[:300]
+                          print(f"::warning::PAT batchDelete failed (HTTP {resp.status}): {body}", flush=True)
+              except urllib.error.HTTPError as exc:
+                  body = exc.read().decode("utf-8", errors="replace")[:300]
+                  print(f"::warning::PAT batchDelete failed (HTTP {exc.code}): {body}", flush=True)
+              except Exception as exc:
+                  print(f"::warning::PAT batchDelete exception: {exc}", flush=True)
+
+          async def download_pat_batch(batch):
               from pikpakapi import PikPakApi
               pat = os.environ["PIKPAK_PAT"].strip()
               client = PikPakApi(username="__pat__", password="__pat__")
@@ -469,33 +508,6 @@ jobs:
               LINK_CHUNK_SIZE = 10
               # Keep concurrency=1: PikPakApi.get_download_url mutates shared self.captcha_token
               LINK_CONCURRENCY = 1
-
-              def pat_perm_delete(file_ids):
-                  import urllib.request, urllib.error
-                  ids = [str(fid).strip() for fid in file_ids if str(fid).strip()]
-                  if not ids:
-                      return
-                  try:
-                      req = urllib.request.Request(
-                          "https://api-drive.mypikpak.com/drive/v1/files:batchDelete",
-                          data=json.dumps({"ids": ids}).encode("utf-8"),
-                          headers={
-                              "Authorization": f"Bearer {pat}",
-                              "Content-Type": "application/json",
-                          },
-                          method="POST",
-                      )
-                      with urllib.request.urlopen(req, timeout=30) as resp:
-                          if resp.status == 200:
-                              print(f"Permanently deleted {len(ids)} PAT file(s) from PikPak after link retrieval.", flush=True)
-                          else:
-                              body = resp.read().decode("utf-8", errors="replace")[:300]
-                              print(f"::warning::PAT batchDelete failed (HTTP {resp.status}): {body}", flush=True)
-                  except urllib.error.HTTPError as exc:
-                      body = exc.read().decode("utf-8", errors="replace")[:300]
-                      print(f"::warning::PAT batchDelete failed (HTTP {exc.code}): {body}", flush=True)
-                  except Exception as exc:
-                      print(f"::warning::PAT batchDelete exception: {exc}", flush=True)
 
               async def fetch_link_with_retry(f, sem):
                   async with sem:
@@ -521,12 +533,9 @@ jobs:
                       print(f"Fetching download links for {len(chunk)} file(s) ({i + 1}-{i + len(chunk)}/{len(batch)})...", flush=True)
                       pairs = await asyncio.gather(*(fetch_link_with_retry(f, sem) for f in chunk))
 
-                      if delete_after_link and pairs:
-                          pat_perm_delete([f["file_id"] for f, _ in pairs])
-
                       input_lines = []
-                      for f, url in pairs:
-                          dest_path = BATCH_DIR / f["rel_path"]
+                      for offset, (f, url) in enumerate(pairs):
+                          dest_path = get_local_download_path(f, i + offset)
                           dest_path.parent.mkdir(parents=True, exist_ok=True)
                           input_lines.append(url)
                           input_lines.append(f"  dir={dest_path.parent}")
@@ -697,13 +706,13 @@ jobs:
 
                   input_lines = []
                   ready_files = []
-                  for f in chunk:
+                  for offset, f in enumerate(chunk):
                       _, url, err = fetch_link_via_rclone(f)
                       if not url:
                           print(f"::warning::Direct link unavailable for {f['rel_path']} ({err}); queuing rclone fallback.", flush=True)
                           fallback_files.append(f)
                           continue
-                      dest_path = BATCH_DIR / f["rel_path"]
+                      dest_path = get_local_download_path(f, i + offset)
                       dest_path.parent.mkdir(parents=True, exist_ok=True)
                       input_lines.append(url)
                       input_lines.append(f"  dir={dest_path.parent}")
@@ -711,10 +720,6 @@ jobs:
                       ready_files.append(f)
 
                   print(f"Fetched {len(ready_files)}/{len(chunk)} direct link(s).", flush=True)
-
-                  if delete_after_link and ready_files:
-                      for f in ready_files:
-                          rclone_perm_delete(f["remote_path"])
 
                   if input_lines:
                       aria_input = Path(RUNNER_TEMP) / "meta" / "aria2_input.txt"
@@ -735,35 +740,42 @@ jobs:
                       if res.returncode != 0:
                           print(f"::warning::aria2c exited with {res.returncode} for chunk {i + 1}-{i + len(chunk)}; checking downloaded files.", flush=True)
                           for f in ready_files:
-                              dest_path = BATCH_DIR / f["rel_path"]
-                              if (not dest_path.is_file() or dest_path.stat().st_size == 0) and f["remote_path"] not in deleted_paths:
+                              dest_path = Path(f["_local_path"]) if f.get("_local_path") else (BATCH_DIR / f["rel_path"])
+                              if not dest_path.is_file() or dest_path.stat().st_size == 0:
+                                  f.pop("_local_path", None)
                                   fallback_files.append(f)
 
               if fallback_files:
                   print(f"Falling back to rclone for {len(fallback_files)} file(s)...", flush=True)
                   download_rclone_batch(fallback_files)
-                  if delete_after_link:
-                      for f in fallback_files:
-                          dest_path = BATCH_DIR / f["rel_path"]
-                          if f["remote_path"] not in deleted_paths and dest_path.is_file() and dest_path.stat().st_size > 0:
-                              rclone_perm_delete(f["remote_path"])
 
           def upload_batch(batch):
+              uploaded = []
               if REPO_TYPE == "bucket":
                   adds = []
                   for f in batch:
-                      local_file = BATCH_DIR / f["rel_path"]
-                      if local_file.is_file():
+                      local_file = Path(f["_local_path"]) if f.get("_local_path") else (BATCH_DIR / f["rel_path"])
+                      if local_file.is_file() and local_file.stat().st_size > 0:
                           adds.append((str(local_file), f["rel_path"]))
+                          uploaded.append(f)
                   if adds:
                       batch_bucket_files(REPO_ID, add=adds, token=HF_TOKEN)
               else:
-                  api.upload_folder(
-                      folder_path=str(BATCH_DIR),
-                      repo_id=REPO_ID,
-                      repo_type=REPO_TYPE,
-                      token=HF_TOKEN,
-                  )
+                  ops = []
+                  for f in batch:
+                      local_file = Path(f["_local_path"]) if f.get("_local_path") else (BATCH_DIR / f["rel_path"])
+                      if local_file.is_file() and local_file.stat().st_size > 0:
+                          ops.append(CommitOperationAdd(path_in_repo=f["rel_path"], path_or_fileobj=str(local_file)))
+                          uploaded.append(f)
+                  if ops:
+                      api.create_commit(
+                          repo_id=REPO_ID,
+                          repo_type=REPO_TYPE,
+                          operations=ops,
+                          commit_message=f"Upload {len(ops)} file(s) from PikPak",
+                          token=HF_TOKEN,
+                      )
+              return uploaded
 
           for idx, batch in enumerate(batches, 1):
               shutil.rmtree(BATCH_DIR, ignore_errors=True)
@@ -773,13 +785,21 @@ jobs:
               print(f"\n=== Batch {idx}/{len(batches)}: {len(batch)} file(s), {batch_gb:.2f} GB (free disk: {cur_free_gb:.2f} GB) ===", flush=True)
 
               if AUTH_TYPE == "free_webdav":
-                  download_free_batch(batch, delete_after_link=DELETE_AFTER_LINK)
+                  download_free_batch(batch, delete_after_link=False)
               elif AUTH_TYPE == "webdav":
                   download_rclone_batch(batch)
               else:
-                  asyncio.run(download_pat_batch(batch, delete_after_link=DELETE_AFTER_LINK))
+                  asyncio.run(download_pat_batch(batch))
 
-              upload_batch(batch)
+              uploaded = upload_batch(batch)
+              if DELETE_AFTER_LINK and uploaded:
+                  if AUTH_TYPE == "pat":
+                      pat_perm_delete([f["file_id"] for f in uploaded], os.environ["PIKPAK_PAT"].strip())
+                  elif AUTH_TYPE == "free_webdav":
+                      for f in uploaded:
+                          if f.get("remote_path"):
+                              subprocess.run(["rclone", "deletefile", f"pikpak:{f['remote_path']}", "--pikpak-no-trash"], check=False)
+                              print(f"Permanently deleted from PikPak after HF upload: {f['remote_path']}", flush=True)
               print(f"Batch {idx}/{len(batches)} uploaded to HF. Deleting local batch files...")
               shutil.rmtree(BATCH_DIR, ignore_errors=True)
 
