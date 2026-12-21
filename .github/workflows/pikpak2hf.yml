@@ -210,6 +210,17 @@ jobs:
           REPO_TYPE = os.environ.get("REPO_TYPE", "model").strip().lower()
           FOLDER_MODE = os.environ.get("FOLDER_MODE", "relative").strip().lower()
           os.environ["HF_TOKEN"] = HF_TOKEN
+          START_TIME = time.monotonic()
+          CHECKPOINT_SECONDS = int(5.25 * 3600)       # 05:15 soft check
+          HARD_CHECKPOINT_SECONDS = int((5 * 60 + 35) * 60)  # 05:35 hard cutoff (25m HF buffer)
+          ETA_GRACE_SECONDS = 15 * 60                 # wait up to 15m if ETA looks short
+          RESUME_PREFIX = "__resume"
+
+          def is_checkpoint_due():
+              return (time.monotonic() - START_TIME) >= CHECKPOINT_SECONDS
+
+          def is_hard_checkpoint_due():
+              return (time.monotonic() - START_TIME) >= HARD_CHECKPOINT_SECONDS
 
           def fetch_existing_hf_files():
               existing = set()
@@ -373,9 +384,9 @@ jobs:
           REPO_TYPE:   ${{ github.event.inputs.repo_type || 'model' }}
         run: |
           cat << 'EOF' > "$RUNNER_TEMP/run_batches.py"
-          import asyncio, hashlib, json, os, re, shutil, subprocess, sys
+          import asyncio, hashlib, json, os, re, shutil, subprocess, sys, time
           from pathlib import Path
-          from huggingface_hub import CommitOperationAdd, HfApi
+          from huggingface_hub import CommitOperationAdd, CommitOperationDelete, HfApi, hf_hub_download
 
           RUNNER_TEMP = os.environ.get("RUNNER_TEMP", ".")
           PLAN_PATH = os.path.join(RUNNER_TEMP, "meta", "plan.json")
@@ -499,7 +510,160 @@ jobs:
               except Exception as exc:
                   print(f"::warning::PAT batchDelete exception: {exc}", flush=True)
 
-          async def download_pat_batch(batch):
+          def get_resume_key(f):
+              rel = f.get("rel_path") or f.get("file_id") or ""
+              return hashlib.sha1(rel.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+          def _resume_paths_in_hf(f):
+              key = get_resume_key(f)
+              return f"{RESUME_PREFIX}/{key}.part", f"{RESUME_PREFIX}/{key}.aria2"
+
+          def restore_checkpoint_if_exists(f, dest_path, repo_files_set):
+              if REPO_TYPE == "bucket":
+                  return False
+              part_in_hf, aria_in_hf = _resume_paths_in_hf(f)
+              if part_in_hf not in repo_files_set or aria_in_hf not in repo_files_set:
+                  return False
+              print(f"Found HF checkpoint for {f['rel_path']}; restoring before resuming...", flush=True)
+              try:
+                  tmp_dir = Path(RUNNER_TEMP) / "resume_dl"
+                  tmp_dir.mkdir(parents=True, exist_ok=True)
+                  dl_part = hf_hub_download(repo_id=REPO_ID, repo_type=REPO_TYPE, filename=part_in_hf, token=HF_TOKEN, local_dir=str(tmp_dir))
+                  dl_aria = hf_hub_download(repo_id=REPO_ID, repo_type=REPO_TYPE, filename=aria_in_hf, token=HF_TOKEN, local_dir=str(tmp_dir))
+                  dest_path.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.move(dl_part, str(dest_path))
+                  shutil.move(dl_aria, str(dest_path) + ".aria2")
+                  f["_had_checkpoint"] = True
+                  print(f"Restored checkpoint for {f['rel_path']} ({dest_path.stat().st_size / (1024**3):.2f} GB).", flush=True)
+                  return True
+              except Exception as exc:
+                  print(f"::warning::Failed to restore checkpoint for {f['rel_path']} ({exc}); starting fresh.", flush=True)
+                  return False
+
+          def save_checkpoint_to_hf(files):
+              if REPO_TYPE == "bucket":
+                  print("::warning::Checkpoint save is not implemented for HF buckets yet.", flush=True)
+                  return 0
+              ops = []
+              saved = 0
+              for f in files:
+                  lp = f.get("_local_path")
+                  if not lp:
+                      continue
+                  dest_path = Path(lp)
+                  aria_path = Path(str(dest_path) + ".aria2")
+                  if dest_path.is_file() and aria_path.is_file():
+                      part_in_hf, aria_in_hf = _resume_paths_in_hf(f)
+                      ops.append(CommitOperationAdd(path_in_repo=part_in_hf, path_or_fileobj=str(dest_path)))
+                      ops.append(CommitOperationAdd(path_in_repo=aria_in_hf, path_or_fileobj=str(aria_path)))
+                      saved += 1
+                      print(f"Queueing checkpoint for {f['rel_path']} ({dest_path.stat().st_size / (1024**3):.2f} GB)...", flush=True)
+              if ops:
+                  api.create_commit(
+                      repo_id=REPO_ID,
+                      repo_type=REPO_TYPE,
+                      operations=ops,
+                      commit_message=f"Checkpoint {saved} incomplete download(s) at 05:15",
+                      token=HF_TOKEN,
+                  )
+                  print(f"Saved {saved} checkpoint(s) to {RESUME_PREFIX}/ on Hugging Face.", flush=True)
+              return saved
+
+          def cleanup_checkpoint_from_hf(files, repo_files_set):
+              if REPO_TYPE == "bucket":
+                  return
+              ops = []
+              for f in files:
+                  if not f.get("_had_checkpoint"):
+                      continue
+                  part_in_hf, aria_in_hf = _resume_paths_in_hf(f)
+                  for rf in (part_in_hf, aria_in_hf):
+                      if rf in repo_files_set:
+                          ops.append(CommitOperationDelete(path_in_repo=rf))
+              if ops:
+                  try:
+                      api.create_commit(
+                          repo_id=REPO_ID,
+                          repo_type=REPO_TYPE,
+                          operations=ops,
+                          commit_message="Clean up completed download checkpoint(s)",
+                          token=HF_TOKEN,
+                      )
+                      print(f"Cleaned up {len(ops) // 2} completed checkpoint(s) from HF.", flush=True)
+                  except Exception as exc:
+                      print(f"::warning::Failed to clean up checkpoint files: {exc}", flush=True)
+
+          def _chunk_progress_bytes(files):
+              downloaded = 0
+              expected = 0
+              for f in (files or []):
+                  sz = int(f.get("size") or 0)
+                  expected += sz
+                  lp = f.get("_local_path")
+                  if lp and Path(lp).is_file():
+                      cur = Path(lp).stat().st_size
+                      downloaded += min(cur, sz) if sz > 0 else cur
+              return downloaded, expected
+
+          def _stop_proc_gracefully(proc):
+              proc.terminate()
+              try:
+                  proc.wait(timeout=20)
+              except subprocess.TimeoutExpired:
+                  proc.kill()
+                  proc.wait()
+
+          def run_aria2_with_checkpoint(cmd, files=None):
+              proc = subprocess.Popen(cmd)
+              last_eta_check = 0.0
+              while True:
+                  rc = proc.poll()
+                  if rc is not None:
+                      return "done", rc
+                  now = time.monotonic()
+                  if is_hard_checkpoint_due():
+                      print("\nReached 05:35 hard cutoff; stopping aria2c for checkpoint...", flush=True)
+                      _stop_proc_gracefully(proc)
+                      return "checkpoint", proc.returncode
+                  if is_checkpoint_due() and (now - last_eta_check) >= 30:
+                      last_eta_check = now
+                      if not files:
+                          print("\nReached 05:15 elapsed time limit; stopping aria2c for checkpoint...", flush=True)
+                          _stop_proc_gracefully(proc)
+                          return "checkpoint", proc.returncode
+                      dl0, expected = _chunk_progress_bytes(files)
+                      t0 = time.monotonic()
+                      # Sample speed over 10s while checking if aria2c exits early
+                      for _ in range(2):
+                          time.sleep(5)
+                          rc = proc.poll()
+                          if rc is not None:
+                              return "done", rc
+                      dl1, expected = _chunk_progress_bytes(files)
+                      dt = max(1e-3, time.monotonic() - t0)
+                      speed = (dl1 - dl0) / dt
+                      remaining = max(0, expected - dl1)
+                      if expected > 0 and speed > 0:
+                          eta_s = remaining / speed
+                          if eta_s <= ETA_GRACE_SECONDS:
+                              print(
+                                  f"\n[05:15 soft check] ETA ~{eta_s / 60:.1f} min "
+                                  f"({dl1 / (1024**3):.2f}/{expected / (1024**3):.2f} GB, "
+                                  f"{speed / (1024**2):.2f} MB/s) <= 15m; letting aria2c finish (hard cutoff 05:35)...",
+                                  flush=True,
+                              )
+                              continue
+                          print(
+                              f"\n[05:15 soft check] ETA ~{eta_s / 60:.1f} min > 15m; stopping aria2c for checkpoint...",
+                              flush=True,
+                          )
+                      else:
+                          print("\n[05:15 soft check] Speed stalled or unknown; stopping aria2c for checkpoint...", flush=True)
+                      _stop_proc_gracefully(proc)
+                      return "checkpoint", proc.returncode
+                  time.sleep(5)
+
+          async def download_pat_batch(batch, repo_files_set=None):
               from pikpakapi import PikPakApi
               pat = os.environ["PIKPAK_PAT"].strip()
               client = PikPakApi(username="__pat__", password="__pat__")
@@ -537,13 +701,15 @@ jobs:
                       for offset, (f, url) in enumerate(pairs):
                           dest_path = get_local_download_path(f, i + offset)
                           dest_path.parent.mkdir(parents=True, exist_ok=True)
+                          if repo_files_set:
+                              restore_checkpoint_if_exists(f, dest_path, repo_files_set)
                           input_lines.append(url)
                           input_lines.append(f"  dir={dest_path.parent}")
                           input_lines.append(f"  out={dest_path.name}")
 
                       aria_input = Path(RUNNER_TEMP) / "meta" / "aria2_input.txt"
                       aria_input.write_text("\n".join(input_lines) + "\n", encoding="utf-8")
-                      subprocess.run([
+                      status, rc = run_aria2_with_checkpoint([
                           "aria2c",
                           f"--input-file={aria_input}",
                           "--max-concurrent-downloads=2",
@@ -551,10 +717,16 @@ jobs:
                           "--split=8",
                           "--min-split-size=1M",
                           "--file-allocation=none",
+                          "--continue=true",
                           "--max-tries=10",
                           "--retry-wait=5",
                           "--header=Referer: https://mypikpak.com",
-                      ], check=True)
+                      ], files=[f for f, _ in pairs])
+                      if status == "checkpoint":
+                          return True
+                      if rc != 0:
+                          raise subprocess.CalledProcessError(rc, "aria2c")
+                  return False
               finally:
                   await client.httpx_client.aclose()
 
@@ -620,7 +792,7 @@ jobs:
                   if res.returncode != 0:
                       print(f"::warning::rclone copyto failed for {f['remote_path']} (exit {res.returncode}); skipping.")
 
-          def download_free_batch(batch, delete_after_link=False):
+          def download_free_batch(batch, delete_after_link=False, repo_files_set=None):
               import re, threading, time
 
               LINK_CHUNK_SIZE = 10
@@ -714,6 +886,8 @@ jobs:
                           continue
                       dest_path = get_local_download_path(f, i + offset)
                       dest_path.parent.mkdir(parents=True, exist_ok=True)
+                      if repo_files_set:
+                          restore_checkpoint_if_exists(f, dest_path, repo_files_set)
                       input_lines.append(url)
                       input_lines.append(f"  dir={dest_path.parent}")
                       input_lines.append(f"  out={dest_path.name}")
@@ -724,7 +898,7 @@ jobs:
                   if input_lines:
                       aria_input = Path(RUNNER_TEMP) / "meta" / "aria2_input.txt"
                       aria_input.write_text("\n".join(input_lines) + "\n", encoding="utf-8")
-                      res = subprocess.run([
+                      status, rc = run_aria2_with_checkpoint([
                           "aria2c",
                           f"--input-file={aria_input}",
                           "--max-concurrent-downloads=4",
@@ -736,9 +910,11 @@ jobs:
                           "--max-tries=5",
                           "--retry-wait=3",
                           "--header=Referer: https://mypikpak.com",
-                      ])
-                      if res.returncode != 0:
-                          print(f"::warning::aria2c exited with {res.returncode} for chunk {i + 1}-{i + len(chunk)}; checking downloaded files.", flush=True)
+                      ], files=ready_files)
+                      if status == "checkpoint":
+                          return True
+                      if rc != 0:
+                          print(f"::warning::aria2c exited with {rc} for chunk {i + 1}-{i + len(chunk)}; checking downloaded files.", flush=True)
                           for f in ready_files:
                               dest_path = Path(f["_local_path"]) if f.get("_local_path") else (BATCH_DIR / f["rel_path"])
                               if not dest_path.is_file() or dest_path.stat().st_size == 0:
@@ -746,8 +922,11 @@ jobs:
                                   fallback_files.append(f)
 
               if fallback_files:
+                  if is_checkpoint_due():
+                      return True
                   print(f"Falling back to rclone for {len(fallback_files)} file(s)...", flush=True)
                   download_rclone_batch(fallback_files)
+              return False
 
           def upload_batch(batch):
               uploaded = []
@@ -755,7 +934,7 @@ jobs:
                   adds = []
                   for f in batch:
                       local_file = Path(f["_local_path"]) if f.get("_local_path") else (BATCH_DIR / f["rel_path"])
-                      if local_file.is_file() and local_file.stat().st_size > 0:
+                      if local_file.is_file() and local_file.stat().st_size > 0 and not Path(str(local_file) + ".aria2").is_file():
                           adds.append((str(local_file), f["rel_path"]))
                           uploaded.append(f)
                   if adds:
@@ -764,7 +943,7 @@ jobs:
                   ops = []
                   for f in batch:
                       local_file = Path(f["_local_path"]) if f.get("_local_path") else (BATCH_DIR / f["rel_path"])
-                      if local_file.is_file() and local_file.stat().st_size > 0:
+                      if local_file.is_file() and local_file.stat().st_size > 0 and not Path(str(local_file) + ".aria2").is_file():
                           ops.append(CommitOperationAdd(path_in_repo=f["rel_path"], path_or_fileobj=str(local_file)))
                           uploaded.append(f)
                   if ops:
@@ -777,21 +956,34 @@ jobs:
                       )
               return uploaded
 
+          repo_files_set = set()
+          if REPO_TYPE != "bucket":
+              try:
+                  repo_files_set = set(api.list_repo_files(repo_id=REPO_ID, repo_type=REPO_TYPE, token=HF_TOKEN))
+              except Exception as exc:
+                  print(f"::warning::Could not list HF repo files for checkpoint lookup: {exc}", flush=True)
+
           for idx, batch in enumerate(batches, 1):
+              if is_checkpoint_due():
+                  print(f"\nReached 05:15 before starting Batch {idx}/{len(batches)}. Stopping cleanly; re-run to continue.", flush=True)
+                  sys.exit(0)
               shutil.rmtree(BATCH_DIR, ignore_errors=True)
               BATCH_DIR.mkdir(parents=True, exist_ok=True)
               cur_free_gb = shutil.disk_usage(RUNNER_TEMP).free / (1024 ** 3)
               batch_gb = sum(int(f.get("size") or 0) for f in batch) / (1024 ** 3)
               print(f"\n=== Batch {idx}/{len(batches)}: {len(batch)} file(s), {batch_gb:.2f} GB (free disk: {cur_free_gb:.2f} GB) ===", flush=True)
 
+              hit_checkpoint = False
               if AUTH_TYPE == "free_webdav":
-                  download_free_batch(batch, delete_after_link=False)
+                  hit_checkpoint = download_free_batch(batch, delete_after_link=False, repo_files_set=repo_files_set)
               elif AUTH_TYPE == "webdav":
                   download_rclone_batch(batch)
               else:
-                  asyncio.run(download_pat_batch(batch))
+                  hit_checkpoint = asyncio.run(download_pat_batch(batch, repo_files_set=repo_files_set))
 
               uploaded = upload_batch(batch)
+              if uploaded:
+                  cleanup_checkpoint_from_hf(uploaded, repo_files_set)
               if DELETE_AFTER_LINK and uploaded:
                   if AUTH_TYPE == "pat":
                       pat_perm_delete([f["file_id"] for f in uploaded], os.environ["PIKPAK_PAT"].strip())
@@ -800,6 +992,11 @@ jobs:
                           if f.get("remote_path"):
                               subprocess.run(["rclone", "deletefile", f"pikpak:{f['remote_path']}", "--pikpak-no-trash"], check=False)
                               print(f"Permanently deleted from PikPak after HF upload: {f['remote_path']}", flush=True)
+              if hit_checkpoint:
+                  saved = save_checkpoint_to_hf(batch)
+                  shutil.rmtree(BATCH_DIR, ignore_errors=True)
+                  print(f"\nStopped cleanly at 05:15 checkpoint ({saved} partial download(s) saved to {RESUME_PREFIX}/). Re-run workflow to resume.", flush=True)
+                  sys.exit(0)
               print(f"Batch {idx}/{len(batches)} uploaded to HF. Deleting local batch files...")
               shutil.rmtree(BATCH_DIR, ignore_errors=True)
 
