@@ -210,17 +210,6 @@ jobs:
           REPO_TYPE = os.environ.get("REPO_TYPE", "model").strip().lower()
           FOLDER_MODE = os.environ.get("FOLDER_MODE", "relative").strip().lower()
           os.environ["HF_TOKEN"] = HF_TOKEN
-          START_TIME = time.monotonic()
-          CHECKPOINT_SECONDS = int(5.25 * 3600)       # 05:15 soft check
-          HARD_CHECKPOINT_SECONDS = int((5 * 60 + 35) * 60)  # 05:35 hard cutoff (25m HF buffer)
-          ETA_GRACE_SECONDS = 15 * 60                 # wait up to 15m if ETA looks short
-          RESUME_PREFIX = "__resume"
-
-          def is_checkpoint_due():
-              return (time.monotonic() - START_TIME) >= CHECKPOINT_SECONDS
-
-          def is_hard_checkpoint_due():
-              return (time.monotonic() - START_TIME) >= HARD_CHECKPOINT_SECONDS
 
           def fetch_existing_hf_files():
               existing = set()
@@ -398,6 +387,17 @@ jobs:
           REPO_ID = os.environ["REPO_ID"].strip()
           REPO_TYPE = os.environ.get("REPO_TYPE", "model").strip().lower()
           os.environ["HF_TOKEN"] = HF_TOKEN
+          START_TIME = time.monotonic()
+          CHECKPOINT_SECONDS = int(5.25 * 3600)       # 05:15 soft check
+          HARD_CHECKPOINT_SECONDS = int((5 * 60 + 35) * 60)  # 05:35 hard cutoff (25m HF buffer)
+          ETA_GRACE_SECONDS = 15 * 60                 # wait up to 15m if ETA looks short
+          RESUME_PREFIX = "__resume"
+
+          def is_checkpoint_due():
+              return (time.monotonic() - START_TIME) >= CHECKPOINT_SECONDS
+
+          def is_hard_checkpoint_due():
+              return (time.monotonic() - START_TIME) >= HARD_CHECKPOINT_SECONDS
 
           # Dynamically detect free disk space on RUNNER_TEMP before planning batches
           disk = shutil.disk_usage(RUNNER_TEMP)
