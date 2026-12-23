@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       delete_after_link:
-        description: "Permanently delete from PikPak after successful HF upload (pat, webdav, free_webdav)"
+        description: "Permanently delete from PikPak once the link is verified (webdav: after verified upload). No undo."
         required: false
         default: "false"
         type: choice
@@ -272,6 +272,9 @@ jobs:
                       rel = str(entry.get("Path") or entry.get("Name") or "").lstrip("/")
                       if not rel:
                           continue
+                      if "__pending_delete" in (target + "/" + rel).split("/"):
+                          print(f"::warning::Left in holding folder by an earlier run, move it back manually: {target.rstrip('/')}/{rel}")
+                          continue
                       remote = target.rstrip("/") + "/" + rel if target != "/" else "/" + rel
                       if len(entries) == 1 and target != "/" and PurePosixPath(target).name == rel:
                           remote = target
@@ -430,6 +433,7 @@ jobs:
               extra = {"space_sdk": "static"} if REPO_TYPE == "space" else {}
               api.create_repo(repo_id=REPO_ID, repo_type=REPO_TYPE, token=HF_TOKEN, exist_ok=True, **extra)
 
+          files.sort(key=lambda f: int(f.get("size") or 0))
           batches = []
           cur, cur_bytes = [], 0
           for f in files:
@@ -484,32 +488,165 @@ jobs:
               f["_local_path"] = str(short_path)
               return short_path
 
-          def pat_perm_delete(file_ids, pat):
-              import urllib.request, urllib.error
-              ids = [str(fid).strip() for fid in file_ids if str(fid).strip()]
-              if not ids:
-                  return
+          HOLD_DIR = "__pending_delete"
+          LEDGER = Path(RUNNER_TEMP) / "meta" / "pending.json"
+          pending = {}  # rel_path -> file dict, removed from source but not yet purged
+
+          def save_ledger():
+              LEDGER.write_text(json.dumps([
+                  {"auth": AUTH_TYPE, "id": f.get("file_id"), "orig": f.get("_orig_path"), "held": f.get("remote_path")}
+                  for f in pending.values()]), encoding="utf-8")
+
+          def link_is_good(url, size):
+              """Read the first and last byte and confirm the server reports the expected size."""
+              import urllib.request
+              if size <= 0:
+                  return False
+              for pos in (0, size - 1):
+                  try:
+                      req = urllib.request.Request(url, headers={"Range": f"bytes={pos}-{pos}", "Referer": "https://mypikpak.com"})
+                      with urllib.request.urlopen(req, timeout=30) as r:
+                          if r.status != 206 or r.headers.get("Content-Range", "") != f"bytes {pos}-{pos}/{size}" or len(r.read(2)) != 1:
+                              return False
+                  except Exception:
+                      return False
+              return True
+
+          def pat_api(action, ids):
+              import urllib.request
               try:
                   req = urllib.request.Request(
-                      "https://api-drive.mypikpak.com/drive/v1/files:batchDelete",
+                      f"https://api-drive.mypikpak.com/drive/v1/files:{action}",
                       data=json.dumps({"ids": ids}).encode("utf-8"),
-                      headers={
-                          "Authorization": f"Bearer {pat}",
-                          "Content-Type": "application/json",
-                      },
-                      method="POST",
-                  )
-                  with urllib.request.urlopen(req, timeout=30) as resp:
-                      if 200 <= resp.status < 300:
-                          print(f"Permanently deleted {len(ids)} PAT file(s) from PikPak after successful HF upload.", flush=True)
-                      else:
-                          body = resp.read().decode("utf-8", errors="replace")[:300]
-                          print(f"::warning::PAT batchDelete failed (HTTP {resp.status}): {body}", flush=True)
-              except urllib.error.HTTPError as exc:
-                  body = exc.read().decode("utf-8", errors="replace")[:300]
-                  print(f"::warning::PAT batchDelete failed (HTTP {exc.code}): {body}", flush=True)
+                      headers={"Authorization": f"Bearer {os.environ['PIKPAK_PAT'].strip()}", "Content-Type": "application/json"},
+                      method="POST")
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      return 200 <= r.status < 300
               except Exception as exc:
-                  print(f"::warning::PAT batchDelete exception: {exc}", flush=True)
+                  print(f"::warning::PikPak {action} failed: {exc}", flush=True)
+                  return False
+
+          def rclone_ok(*args):
+              return subprocess.run(["rclone", *args], env=rclone_env).returncode == 0
+
+          def restore_one(f):
+              if AUTH_TYPE == "pat":
+                  ok = pat_api("batchUntrash", [f["file_id"]])
+              else:
+                  ok = rclone_ok("moveto", f"pikpak:{f['remote_path']}", f"pikpak:{f['_orig_path']}")
+                  if ok:
+                      f["remote_path"] = f["_orig_path"]
+              if ok:
+                  pending.pop(f["rel_path"], None)
+                  print(f"Restored to PikPak: {f['rel_path']}", flush=True)
+              else:
+                  print(f"::error::Could not restore {f['rel_path']}. Recover it from PikPak trash or {HOLD_DIR}/.", flush=True)
+              save_ledger()
+
+          def soft_delete_verified(f, url):
+              """Remove from the source only if the link works, and undo it if the link then stops working."""
+              if not DELETE_AFTER_LINK:
+                  return
+              size = int(f.get("size") or 0)
+              if not link_is_good(url, size):
+                  print(f"::warning::Link not verified, keeping on PikPak: {f['rel_path']}", flush=True)
+                  return
+              if AUTH_TYPE == "pat":
+                  ok = pat_api("batchTrash", [f["file_id"]])
+              else:
+                  orig = f["remote_path"]
+                  held = f"/{HOLD_DIR}/{orig.lstrip('/')}"
+                  ok = rclone_ok("moveto", f"pikpak:{orig}", f"pikpak:{held}")
+                  if ok:
+                      f["_orig_path"], f["remote_path"] = orig, held
+              if not ok:
+                  print(f"::warning::Could not remove from source: {f['rel_path']}", flush=True)
+                  return
+              pending[f["rel_path"]] = f
+              save_ledger()
+              if not link_is_good(url, size):
+                  print(f"::warning::Link stopped working after removal: {f['rel_path']}", flush=True)
+                  restore_one(f)
+
+          MIN_SPEED = 10 * 1024 * 1024   # assumed worst-case bytes/s
+          delete_state = {"on": True}
+
+          def purge_after_link(f, url, batch_bytes):
+              """Free PikPak space now. Only the download link remains afterwards."""
+              if not (DELETE_AFTER_LINK and delete_state["on"]):
+                  return
+              if time.monotonic() - START_TIME + batch_bytes / MIN_SPEED >= CHECKPOINT_SECONDS:
+                  print(f"Too large to guarantee finishing this run; deleting after upload instead: {f['rel_path']}", flush=True)
+                  return
+              soft_delete_verified(f, url)   # verify, trash/move, verify again
+              if f["rel_path"] not in pending:
+                  return
+              if AUTH_TYPE == "pat":
+                  ok = pat_api("batchDelete", [f["file_id"]])
+              else:
+                  ok = rclone_ok("deletefile", f"pikpak:{f['remote_path']}", "--pikpak-use-trash=false")
+              if not ok:
+                  restore_one(f)
+                  return
+              pending.pop(f["rel_path"], None)
+              save_ledger()
+              f["_purged"], f["_url"], f["_dest"] = True, url, f["_local_path"]
+              print(f"Permanently deleted from PikPak (link verified): {f['rel_path']}", flush=True)
+              time.sleep(5)
+              if not link_is_good(url, int(f["size"])):
+                  delete_state["on"] = False
+                  print(f"::error::Link died after permanent delete: {f['rel_path']}. No more early deletes this run.", flush=True)
+
+          def retry_purged(files_):
+              """These exist nowhere on PikPak, so keep retrying the same link."""
+              for f in files_:
+                  dest = Path(f["_dest"])
+                  f["_local_path"] = str(dest)
+                  for attempt in range(5):
+                      if dest.is_file() and dest.stat().st_size == int(f["size"]) and not Path(str(dest) + ".aria2").is_file():
+                          break
+                      time.sleep(30 * attempt)
+                      subprocess.run(["aria2c", f"--dir={dest.parent}", f"--out={dest.name}", "--continue=true",
+                                      "--max-connection-per-server=4", "--split=4", "--max-tries=10", "--retry-wait=10",
+                                      "--file-allocation=none", "--header=Referer: https://mypikpak.com", f["_url"]])
+
+          def upload_with_retry(batch):
+              for attempt in range(6):
+                  try:
+                      return upload_batch(batch)
+                  except Exception as exc:
+                      print(f"::warning::HF upload attempt {attempt + 1}/6 failed: {exc}", flush=True)
+                      time.sleep(min(600, 60 * 2 ** attempt))
+              print("::error::HF upload failed after 6 attempts.", flush=True)
+              return []
+
+          def hf_verified(files_):
+              """Return only the files whose size on Hugging Face matches PikPak."""
+              paths = [f["rel_path"] for f in files_]
+              try:
+                  if REPO_TYPE == "bucket":
+                      infos = api.get_bucket_paths_info(REPO_ID, paths, token=HF_TOKEN)
+                  else:
+                      infos = api.get_paths_info(REPO_ID, paths, repo_type=REPO_TYPE, token=HF_TOKEN)
+                  sizes = {i.path: i.size for i in infos}
+              except Exception as exc:
+                  print(f"::warning::Could not verify HF upload, nothing will be purged: {exc}", flush=True)
+                  return []
+              return [f for f in files_ if int(f.get("size") or 0) > 0 and sizes.get(f["rel_path"]) == int(f["size"])]
+
+          def purge(files_):
+              for f in hf_verified(files_):
+                  if AUTH_TYPE == "pat":
+                      ok = pat_api("batchDelete", [f["file_id"]])
+                  else:
+                      flags = ["--pikpak-use-trash=false"] if AUTH_TYPE == "free_webdav" else []
+                      ok = rclone_ok("deletefile", f"pikpak:{f['remote_path']}", *flags)
+                  if ok:
+                      pending.pop(f["rel_path"], None)
+                      print(f"HF size verified, deleted from PikPak: {f['rel_path']}", flush=True)
+                  else:
+                      print(f"::warning::Delete failed: {f['rel_path']}", flush=True)
+              save_ledger()
 
           def get_resume_key(f):
               rel = f.get("rel_path") or f.get("file_id") or ""
@@ -689,7 +826,8 @@ jobs:
                               wait_s = 2.0 * (attempt + 1)
                               print(f"::warning::get_download_url retry {attempt + 1}/4 for {f['rel_path']} ({exc}); waiting {wait_s:.0f}s", flush=True)
                               await asyncio.sleep(wait_s)
-                      raise last_err
+                      print(f"::warning::No link, keeping on PikPak: {f['rel_path']} ({last_err})", flush=True)
+                      return f, None
 
               try:
                   sem = asyncio.Semaphore(LINK_CONCURRENCY)
@@ -700,6 +838,8 @@ jobs:
 
                       input_lines = []
                       for offset, (f, url) in enumerate(pairs):
+                          if not url:
+                              continue
                           dest_path = get_local_download_path(f, i + offset)
                           dest_path.parent.mkdir(parents=True, exist_ok=True)
                           if repo_files_set:
@@ -707,6 +847,7 @@ jobs:
                           input_lines.append(url)
                           input_lines.append(f"  dir={dest_path.parent}")
                           input_lines.append(f"  out={dest_path.name}")
+                          purge_after_link(f, url, sum(int(x.get("size") or 0) for x in batch))
 
                       aria_input = Path(RUNNER_TEMP) / "meta" / "aria2_input.txt"
                       aria_input.write_text("\n".join(input_lines) + "\n", encoding="utf-8")
@@ -726,7 +867,8 @@ jobs:
                       if status == "checkpoint":
                           return True
                       if rc != 0:
-                          raise subprocess.CalledProcessError(rc, "aria2c")
+                          print(f"::warning::aria2c exited with {rc}; retrying deleted files.", flush=True)
+                          retry_purged([f for f, _ in pairs if f.get("_purged")])
                   return False
               finally:
                   await client.httpx_client.aclose()
@@ -793,28 +935,10 @@ jobs:
                   if res.returncode != 0:
                       print(f"::warning::rclone copyto failed for {f['remote_path']} (exit {res.returncode}); skipping.")
 
-          def download_free_batch(batch, delete_after_link=False, repo_files_set=None):
-              import re, threading, time
+          def download_free_batch(batch, repo_files_set=None):
+              import re, time
 
               LINK_CHUNK_SIZE = 10
-              delete_lock = threading.Lock()
-              deleted_paths = set()
-
-              def rclone_perm_delete(remote_path):
-                  with delete_lock:
-                      if remote_path in deleted_paths:
-                          return
-                      res = subprocess.run([
-                          "rclone", "deletefile",
-                          "--pikpak-use-trash=false",
-                          f"pikpak:{remote_path}",
-                      ], env=rclone_env)
-                      if res.returncode == 0:
-                          deleted_paths.add(remote_path)
-                          print(f"Permanently deleted from PikPak: {remote_path}", flush=True)
-                      else:
-                          print(f"::warning::rclone deletefile failed for {remote_path} (exit {res.returncode})", flush=True)
-
               def extract_url_from_rclone_dump(dump_text):
                   # 1. Primary: web_content_link from PikPak /drive/v1/files/{id} JSON response
                   m = re.search(r'"web_content_link"\s*:\s*"((?:\\.|[^"\\])+)"', dump_text)
@@ -893,6 +1017,7 @@ jobs:
                       input_lines.append(f"  dir={dest_path.parent}")
                       input_lines.append(f"  out={dest_path.name}")
                       ready_files.append(f)
+                      purge_after_link(f, url, sum(int(x.get("size") or 0) for x in batch))
 
                   print(f"Fetched {len(ready_files)}/{len(chunk)} direct link(s).", flush=True)
 
@@ -922,10 +1047,15 @@ jobs:
                                   f.pop("_local_path", None)
                                   fallback_files.append(f)
 
+              retry_purged([f for f in fallback_files if f.get("_purged")])
+              fallback_files = [f for f in fallback_files if not f.get("_purged")]
               if fallback_files:
                   if is_checkpoint_due():
                       return True
                   print(f"Falling back to rclone for {len(fallback_files)} file(s)...", flush=True)
+                  for f in fallback_files:
+                      if f["rel_path"] in pending:
+                          restore_one(f)
                   download_rclone_batch(fallback_files)
               return False
 
@@ -935,7 +1065,7 @@ jobs:
                   adds = []
                   for f in batch:
                       local_file = Path(f["_local_path"]) if f.get("_local_path") else (BATCH_DIR / f["rel_path"])
-                      if local_file.is_file() and local_file.stat().st_size > 0 and not Path(str(local_file) + ".aria2").is_file():
+                      if local_file.is_file() and local_file.stat().st_size > 0 and (not f.get("size") or local_file.stat().st_size == int(f["size"])) and not Path(str(local_file) + ".aria2").is_file():
                           adds.append((str(local_file), f["rel_path"]))
                           uploaded.append(f)
                   if adds:
@@ -944,7 +1074,7 @@ jobs:
                   ops = []
                   for f in batch:
                       local_file = Path(f["_local_path"]) if f.get("_local_path") else (BATCH_DIR / f["rel_path"])
-                      if local_file.is_file() and local_file.stat().st_size > 0 and not Path(str(local_file) + ".aria2").is_file():
+                      if local_file.is_file() and local_file.stat().st_size > 0 and (not f.get("size") or local_file.stat().st_size == int(f["size"])) and not Path(str(local_file) + ".aria2").is_file():
                           ops.append(CommitOperationAdd(path_in_repo=f["rel_path"], path_or_fileobj=str(local_file)))
                           uploaded.append(f)
                   if ops:
@@ -977,52 +1107,19 @@ jobs:
 
               hit_checkpoint = False
               if AUTH_TYPE == "free_webdav":
-                  hit_checkpoint = download_free_batch(batch, delete_after_link=False, repo_files_set=repo_files_set)
+                  hit_checkpoint = download_free_batch(batch, repo_files_set=repo_files_set)
               elif AUTH_TYPE == "webdav":
                   download_rclone_batch(batch)
               else:
                   hit_checkpoint = asyncio.run(download_pat_batch(batch, repo_files_set=repo_files_set))
 
-              uploaded = upload_batch(batch)
+              uploaded = upload_with_retry(batch)
               if uploaded:
                   cleanup_checkpoint_from_hf(uploaded, repo_files_set)
               if DELETE_AFTER_LINK and uploaded:
-                  if AUTH_TYPE == "pat":
-                      pat_ids = [f["file_id"] for f in uploaded if f.get("file_id")]
-                      if pat_ids:
-                          pat_perm_delete(pat_ids, os.environ["PIKPAK_PAT"].strip())
-                      else:
-                          print("::warning::delete_after_link=true, but no file_id found for uploaded PAT file(s).", flush=True)
-                  elif AUTH_TYPE == "free_webdav":
-                      for f in uploaded:
-                          rp = f.get("remote_path")
-                          if not rp:
-                              continue
-                          res = subprocess.run(
-                              ["rclone", "deletefile", f"pikpak:{rp}", "--pikpak-use-trash=false"],
-                              capture_output=True, text=True, check=False,
-                          )
-                          if res.returncode == 0:
-                              print(f"Permanently deleted from PikPak after HF upload: {rp}", flush=True)
-                          else:
-                              err_txt = (res.stderr or res.stdout or "").strip()[:300]
-                              print(f"::warning::rclone deletefile failed for {rp} (exit {res.returncode}): {err_txt}", flush=True)
-                  elif AUTH_TYPE == "webdav":
-                      for f in uploaded:
-                          rp = f.get("remote_path")
-                          if not rp:
-                              continue
-                          res = subprocess.run(
-                              ["rclone", "deletefile", f"pikpak:{rp}"],
-                              env=rclone_env, capture_output=True, text=True, check=False,
-                          )
-                          if res.returncode == 0:
-                              print(f"Deleted from PikPak (WebDAV) after HF upload: {rp}", flush=True)
-                          else:
-                              err_txt = (res.stderr or res.stdout or "").strip()[:300]
-                              print(f"::warning::WebDAV deletefile failed for {rp} (exit {res.returncode}): {err_txt}", flush=True)
-              elif DELETE_AFTER_LINK and not uploaded:
-                  print("delete_after_link=true, but no files were uploaded in this batch; skipping PikPak delete.", flush=True)
+                  purge([f for f in uploaded if not f.get("_purged")])
+              for f in list(pending.values()):
+                  restore_one(f)
               if hit_checkpoint:
                   saved = save_checkpoint_to_hf(batch)
                   shutil.rmtree(BATCH_DIR, ignore_errors=True)
@@ -1041,3 +1138,30 @@ jobs:
           print(f"\nAll {len(batches)} batch(es) completed!")
           EOF
           python "$RUNNER_TEMP/run_batches.py"
+
+      - name: Restore anything not safely uploaded
+        if: ${{ always() && github.event.inputs.delete_after_link == 'true' }}
+        env:
+          PIKPAK_PAT: ${{ github.event.inputs.pikpak_pat }}
+        run: |
+          cat << 'EOF' > "$RUNNER_TEMP/restore.py"
+          import json, os, subprocess, urllib.request
+          ledger = os.path.join(os.environ["RUNNER_TEMP"], "meta", "pending.json")
+          items = json.load(open(ledger, encoding="utf-8")) if os.path.isfile(ledger) else []
+          # Files already HF-verified but not purged are restored too: keeping is the safe side.
+          for it in items:
+              try:
+                  if it["auth"] == "pat":
+                      req = urllib.request.Request(
+                          "https://api-drive.mypikpak.com/drive/v1/files:batchUntrash",
+                          data=json.dumps({"ids": [it["id"]]}).encode(),
+                          headers={"Authorization": f"Bearer {os.environ['PIKPAK_PAT'].strip()}", "Content-Type": "application/json"},
+                          method="POST")
+                      urllib.request.urlopen(req, timeout=30).close()
+                  else:
+                      subprocess.run(["rclone", "moveto", f"pikpak:{it['held']}", f"pikpak:{it['orig']}"], check=True)
+                  print("Restored:", it["orig"] or it["id"])
+              except Exception as exc:
+                  print(f"::error::Restore failed for {it['orig'] or it['id']}: {exc}")
+          EOF
+          python "$RUNNER_TEMP/restore.py"
