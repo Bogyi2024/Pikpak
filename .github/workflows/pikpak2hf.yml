@@ -257,14 +257,22 @@ jobs:
               env = build_rclone_env()
               files = []
               seen_remote = set()
+              missing = []
               for target in targets:
                   if not target.startswith("/"):
                       target = "/" + target
-                  raw = subprocess.check_output(
-                      ["rclone", "lsjson", f"pikpak:{target}", "--recursive", "--files-only"],
-                      env=env,
-                      text=True,
-                  )
+                  try:
+                      raw = subprocess.check_output(
+                          ["rclone", "lsjson", f"pikpak:{target}", "--recursive", "--files-only"],
+                          env=env,
+                          text=True,
+                      )
+                  except subprocess.CalledProcessError as exc:
+                      if exc.returncode not in (3, 4):  # rclone: directory / file not found
+                          raise
+                      missing.append(target)
+                      print(f"::warning::Not found on PikPak, skipping (deleted, moved or renamed?): {target}", flush=True)
+                      continue
                   entries = json.loads(raw or "[]")
                   for entry in entries:
                       if entry.get("IsDir"):
@@ -290,6 +298,8 @@ jobs:
                           "target_root": "" if is_single else target,
                           "size": int(entry.get("Size") or 0),
                       })
+              if len(missing) == len(targets):
+                  raise SystemExit("::error::None of the given paths exist on PikPak.")
               return files
 
           async def list_pat_files():
