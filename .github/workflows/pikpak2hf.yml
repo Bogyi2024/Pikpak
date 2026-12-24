@@ -1160,13 +1160,32 @@ jobs:
                   download_rclone_batch(fallback_files)
               return False
 
+          def _ready_local_file(f):
+              local_file = Path(f["_local_path"]) if f.get("_local_path") else (BATCH_DIR / f["rel_path"])
+              if not local_file.is_file():
+                  print(f"::warning::Skipping upload (file missing on disk): {f['rel_path']} -> {local_file}", flush=True)
+                  return None
+              aria_file = Path(str(local_file) + ".aria2")
+              if aria_file.is_file():
+                  print(f"::warning::Skipping upload (incomplete, .aria2 exists): {f['rel_path']}", flush=True)
+                  return None
+              actual_size = local_file.stat().st_size
+              if actual_size <= 0:
+                  print(f"::warning::Skipping upload (0 bytes on disk): {f['rel_path']}", flush=True)
+                  return None
+              expected_size = int(f.get("size") or 0)
+              if expected_size > 0 and actual_size != expected_size:
+                  print(f"::warning::Disk size ({actual_size}) differs from PikPak metadata ({expected_size}) for {f['rel_path']}; uploading completed file.", flush=True)
+                  f["size"] = actual_size
+              return local_file
+
           def upload_batch(batch):
               uploaded = []
               if REPO_TYPE == "bucket":
                   adds = []
                   for f in batch:
-                      local_file = Path(f["_local_path"]) if f.get("_local_path") else (BATCH_DIR / f["rel_path"])
-                      if local_file.is_file() and local_file.stat().st_size > 0 and (not f.get("size") or local_file.stat().st_size == int(f["size"])) and not Path(str(local_file) + ".aria2").is_file():
+                      local_file = _ready_local_file(f)
+                      if local_file is not None:
                           adds.append((str(local_file), f["rel_path"]))
                           uploaded.append(f)
                   if adds:
@@ -1174,8 +1193,8 @@ jobs:
               else:
                   ops = []
                   for f in batch:
-                      local_file = Path(f["_local_path"]) if f.get("_local_path") else (BATCH_DIR / f["rel_path"])
-                      if local_file.is_file() and local_file.stat().st_size > 0 and (not f.get("size") or local_file.stat().st_size == int(f["size"])) and not Path(str(local_file) + ".aria2").is_file():
+                      local_file = _ready_local_file(f)
+                      if local_file is not None:
                           ops.append(CommitOperationAdd(path_in_repo=f["rel_path"], path_or_fileobj=str(local_file)))
                           uploaded.append(f)
                   if ops:
