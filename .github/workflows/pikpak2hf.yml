@@ -281,7 +281,7 @@ jobs:
                       if e.get("IsDir"):
                           continue
                       ep = str(e.get("Path") or e.get("Name") or "").lstrip("/")
-                      if ep and PurePosixPath(ep).name == fname:
+                      if ep and PurePosixPath(ep).name.lower() == fname.lower():
                           if "__pending_delete" not in ep.split("/"):
                               hits.append(e)
                   return hits
@@ -297,7 +297,7 @@ jobs:
                       base_name = PurePosixPath(target).name
                       found_target = None
                       if base_name and target != "/":
-                          for alt_dir in ("/My Pack", "/Pack from Shared"):
+                          for alt_dir in ("/My Pack", "/Pack From Shared", "/Pack from Shared"):
                               alt_path = f"{alt_dir}/{base_name}"
                               alt_entries = _lsjson_safe(alt_path)
                               if alt_entries:
@@ -327,7 +327,8 @@ jobs:
                           target = found_target
                   if entries is None:
                       missing.append(target)
-                      print(f"::warning::Not found on PikPak, skipping (deleted, moved or renamed?): {target}", flush=True)
+                      top_sample = sorted({str(e.get("Path") or "").split("/")[0] for e in (root_cache.get("entries") or []) if e.get("Path")})[:12]
+                      print(f"::warning::Not found on PikPak, skipping (deleted, moved or renamed?): {target} | top-level folders/files seen: {top_sample}", flush=True)
                       continue
                   for entry in entries:
                       if entry.get("IsDir"):
