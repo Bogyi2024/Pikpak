@@ -1089,6 +1089,11 @@ jobs:
                               print(f"::add-mask::{url}", flush=True)
                               time.sleep(0.3)
                               return f, url, None
+                          stderr_low = (res.stderr or "").lower()
+                          if "daily_download_size_exceeded" in stderr_low or "exceeded the limit" in stderr_low or "daily_download" in stderr_low:
+                              last_err = "daily_download_size_exceeded"
+                              print(f"::warning::Free account daily_download_size_exceeded for {f['rel_path']}; skipping further rclone link retries.", flush=True)
+                              return f, None, last_err
                           last_err = f"rclone cat exit {res.returncode}, no web_content_link found"
                       except Exception as exc:
                           last_err = str(exc)
@@ -1150,6 +1155,97 @@ jobs:
 
               retry_purged([f for f in fallback_files if f.get("_purged")])
               fallback_files = [f for f in fallback_files if not f.get("_purged")]
+
+              # Instant PAT fallback when free_webdav hits daily_download_size_exceeded (or fails) and pikpak_pat is provided
+              pat_tok = os.environ.get("PIKPAK_PAT", "").strip()
+              if fallback_files and pat_tok:
+                  if is_checkpoint_due():
+                      return True
+                  print(f"::warning::Switching {len(fallback_files)} failed free_webdav file(s) to pikpak_pat instant fallback...", flush=True)
+                  try:
+                      import urllib.request as _ureq, urllib.parse as _uparse
+                      def _pat_get(api_url):
+                          req = _ureq.Request(api_url, headers={"Authorization": f"Bearer {pat_tok}", "User-Agent": "Mozilla/5.0"})
+                          with _ureq.urlopen(req, timeout=30) as resp:
+                              return json.loads(resp.read().decode("utf-8", errors="replace"))
+                      def _build_pat_index():
+                          idx = {}
+                          ptok = ""
+                          flt = _uparse.quote(json.dumps({"trashed": {"eq": False}, "phase": {"eq": "PHASE_TYPE_COMPLETE"}}))
+                          for _ in range(15):
+                              u = f"https://api-drive.mypikpak.com/drive/v1/files?filters={flt}&limit=100"
+                              if ptok:
+                                  u += f"&page_token={_uparse.quote(ptok)}"
+                              data = _pat_get(u)
+                              for it in data.get("files") or []:
+                                  nm = str(it.get("name") or "").strip()
+                                  if nm and it.get("id"):
+                                      idx.setdefault(nm, it["id"])
+                              ptok = data.get("next_page_token") or ""
+                              if not ptok:
+                                  break
+                          return idx
+                      pat_idx = _build_pat_index()
+                      pat_input_lines = []
+                      pat_ready = []
+                      still_failed = []
+                      for idx_i, f in enumerate(fallback_files):
+                          fid = f.get("file_id") or f.get("id") or pat_idx.get(Path(f["rel_path"]).name) or pat_idx.get(Path(f["remote_path"]).name)
+                          if not fid:
+                              still_failed.append(f)
+                              continue
+                          try:
+                              meta = _pat_get(f"https://api-drive.mypikpak.com/drive/v1/files/{fid}")
+                              purl = (meta.get("web_content_link") or "").strip()
+                              if not purl:
+                                  for md in meta.get("medias") or []:
+                                      lu = ((md.get("link") or {}).get("url") or "").strip()
+                                      if lu.startswith("http"):
+                                          purl = lu
+                                          break
+                              if not purl.startswith("http"):
+                                  still_failed.append(f)
+                                  continue
+                              print(f"::add-mask::{purl}", flush=True)
+                              dest_path = get_local_download_path(f, 900 + idx_i)
+                              dest_path.parent.mkdir(parents=True, exist_ok=True)
+                              pat_input_lines.append(purl)
+                              pat_input_lines.append(f"  dir={dest_path.parent}")
+                              pat_input_lines.append(f"  out={dest_path.name}")
+                              pat_ready.append(f)
+                              purge_after_link(f, purl, sum(int(x.get("size") or 0) for x in batch))
+                          except Exception as _pe:
+                              print(f"::warning::PAT fallback link fetch failed for {f['rel_path']}: {_pe}", flush=True)
+                              still_failed.append(f)
+                      if pat_input_lines:
+                          aria_pat = Path(RUNNER_TEMP) / "meta" / "aria2_pat_fallback.txt"
+                          aria_pat.write_text("\n".join(pat_input_lines) + "\n", encoding="utf-8")
+                          st_p, rc_p = run_aria2_with_checkpoint([
+                              "aria2c",
+                              f"--input-file={aria_pat}",
+                              "--max-concurrent-downloads=4",
+                              "--max-connection-per-server=16",
+                              "--split=16",
+                              "--min-split-size=1M",
+                              "--file-allocation=none",
+                              "--continue=true",
+                              "--max-tries=5",
+                              "--retry-wait=3",
+                              "--header=Referer: https://mypikpak.com",
+                          ], files=pat_ready)
+                          if st_p == "checkpoint":
+                              return True
+                          if rc_p != 0:
+                              for f in pat_ready:
+                                  dp = Path(f["_local_path"]) if f.get("_local_path") else (BATCH_DIR / f["rel_path"])
+                                  if not dp.is_file() or dp.stat().st_size == 0 or Path(str(dp) + ".aria2").is_file():
+                                      f.pop("_local_path", None)
+                                      still_failed.append(f)
+                      print(f"PAT fallback handled {len(pat_ready)} file(s); {len(still_failed)} remaining.", flush=True)
+                      fallback_files = still_failed
+                  except Exception as _exc:
+                      print(f"::warning::PAT fallback error: {_exc}", flush=True)
+
               if fallback_files:
                   if is_checkpoint_due():
                       return True
