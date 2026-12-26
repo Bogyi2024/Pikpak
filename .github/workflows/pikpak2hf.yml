@@ -212,17 +212,24 @@ jobs:
           os.environ["HF_TOKEN"] = HF_TOKEN
 
           def fetch_existing_hf_files():
-              existing = set()
+              existing = {}
               api = HfApi(token=HF_TOKEN)
               try:
                   if REPO_TYPE == "bucket":
                       from huggingface_hub import list_bucket_tree
                       for item in list_bucket_tree(REPO_ID, recursive=True, token=HF_TOKEN):
                           if getattr(item, "type", "") == "file" and getattr(item, "path", ""):
-                              existing.add(str(item.path).lstrip("/"))
+                              existing[str(item.path).lstrip("/")] = int(getattr(item, "size", 0) or 0)
                   else:
-                      for path in api.list_repo_files(repo_id=REPO_ID, repo_type=REPO_TYPE, token=HF_TOKEN):
-                          existing.add(str(path).lstrip("/"))
+                      try:
+                          for item in api.list_repo_tree(repo_id=REPO_ID, repo_type=REPO_TYPE, recursive=True, token=HF_TOKEN):
+                              p = getattr(item, "path", "")
+                              sz = getattr(item, "size", None)
+                              if p and sz is not None:
+                                  existing[str(p).lstrip("/")] = int(sz or 0)
+                      except Exception:
+                          for path in api.list_repo_files(repo_id=REPO_ID, repo_type=REPO_TYPE, token=HF_TOKEN):
+                              existing[str(path).lstrip("/")] = 0
                   print(f"Found {len(existing)} existing file(s) on HF ({REPO_TYPE}: {REPO_ID}).")
               except Exception as exc:
                   print(f"HF repo/bucket not yet populated or could not be listed ({exc}); treating as empty.")
@@ -412,6 +419,57 @@ jobs:
                       filtered.append(f)
                   all_files = filtered
 
+          import re as _re
+          def _norm_dup(raw):
+              s = PurePosixPath(str(raw or "").strip()).name
+              s = _re.sub(r"\.[a-z0-9]{2,5}$", "", s, flags=_re.I)
+              s = _re.sub(r"\[[^\]]*\]|\u3010[^\u3011]*\u3011|\([^)]*\)", " ", s)
+              return _re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
+          def _dup_code(raw):
+              m = _re.search(r"\b([a-z]{2,6}-\d{2,6})\b", str(raw or ""), flags=_re.I)
+              return m.group(1).lower() if m else ""
+          def _bigrams(norm_s):
+              s = norm_s.replace(" ", "")
+              if len(s) < 2:
+                  return {s} if s else set()
+              return {s[i:i+2] for i in range(len(s) - 1)}
+          def _dice(a, b):
+              if not a or not b:
+                  return 0.0
+              if len(a) > len(b):
+                  a, b = b, a
+              return (2.0 * sum(1 for x in a if x in b)) / (len(a) + len(b))
+
+          hf_buckets = {}
+          for ep, esz in existing.items():
+              if esz and esz > 0:
+                  norm_e = _norm_dup(ep)
+                  if not norm_e:
+                      continue
+                  bk = esz // 1048576
+                  hf_buckets.setdefault(bk, []).append((ep, esz, _dup_code(ep), _bigrams(norm_e)))
+
+          def _find_fuzzy_dup(rel_path, size):
+              if not size or size <= 0 or not hf_buckets:
+                  return None, 0.0
+              norm_c = _norm_dup(rel_path)
+              if not norm_c:
+                  return None, 0.0
+              bg_c = _bigrams(norm_c)
+              code_c = _dup_code(rel_path)
+              bk = size // 1048576
+              for db in (-1, 0, 1):
+                  for ep, esz, code_e, bg_e in hf_buckets.get(bk + db, ()):
+                      tol = max(1048576, min(size, esz) * 0.001)
+                      if abs(size - esz) > tol:
+                          continue
+                      if code_c and code_e and code_c != code_e:
+                          continue
+                      sim = _dice(bg_c, bg_e)
+                      if sim >= 0.50:
+                          return ep, sim
+              return None, 0.0
+
           to_transfer = []
           skipped = 0
           for f in all_files:
@@ -419,7 +477,12 @@ jobs:
                   skipped += 1
                   print(f"[SKIP] Already on HF: {f['rel_path']}")
               else:
-                  to_transfer.append(f)
+                  dup_path, dup_sim = _find_fuzzy_dup(f["rel_path"], int(f.get("size") or 0))
+                  if dup_path:
+                      skipped += 1
+                      print(f"[SKIP ~{int(dup_sim * 100)}% + size] Already on HF as: {dup_path} (candidate: {f['rel_path']})")
+                  else:
+                      to_transfer.append(f)
 
           total_gb = sum(f["size"] for f in to_transfer) / (1024 ** 3)
           print(f"\nSummary: {len(all_files)} total, {skipped} skipped (already on HF), {len(to_transfer)} queued ({total_gb:.2f} GB).")
