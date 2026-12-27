@@ -1065,12 +1065,13 @@ jobs:
                   common_flags = [
                       "--disable", "NoMultiThreading",
                       "--transfers=4",
-                      "--multi-thread-streams=32",
+                      "--multi-thread-streams=16",
                       "--multi-thread-chunk-size=8M",
                       "--multi-thread-cutoff=8M",
                       "--buffer-size=64M",
-                      "--retries=5",
-                      "--low-level-retries=10",
+                      "--inplace",
+                      "--retries=2",
+                      "--low-level-retries=5",
                       "--stats=5s",
                       "-v",
                   ]
@@ -1080,8 +1081,9 @@ jobs:
                       "--multi-thread-cutoff=8M",
                       "--transfers=8",
                       "--buffer-size=64M",
-                      "--retries=5",
-                      "--low-level-retries=10",
+                      "--inplace",
+                      "--retries=2",
+                      "--low-level-retries=5",
                       "--stats=5s",
                       "-v",
                   ]
@@ -1111,7 +1113,11 @@ jobs:
                       *common_flags,
                   ], env=rclone_env)
                   if res.returncode != 0:
-                      print(f"::warning::rclone copyto failed for {f['remote_path']} (exit {res.returncode}); skipping.")
+                      if AUTH_TYPE == "free_webdav":
+                          print(f"::warning::rclone copyto failed for {f['remote_path']} (exit {res.returncode}); falling back to fresh-link resumable aria2c...", flush=True)
+                          download_free_batch([f])
+                      else:
+                          print(f"::warning::rclone copyto failed for {f['remote_path']} (exit {res.returncode}); skipping.")
 
           def download_free_batch(batch, repo_files_set=None):
               import re, time
