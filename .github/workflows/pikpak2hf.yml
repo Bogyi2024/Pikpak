@@ -1068,7 +1068,7 @@ jobs:
                       "--multi-thread-streams=16",
                       "--multi-thread-chunk-size=8M",
                       "--multi-thread-cutoff=8M",
-                      "--buffer-size=128M",
+                      "--buffer-size=64M",
                       "--inplace",
                       "--retries=2",
                       "--low-level-retries=5",
@@ -1106,6 +1106,56 @@ jobs:
               for f in singles:
                   dest_path = BATCH_DIR / f["rel_path"]
                   dest_path.parent.mkdir(parents=True, exist_ok=True)
+                  if AUTH_TYPE == "webdav":
+                      import time as _time
+                      import urllib.parse as _up
+                      w_base = os.environ.get("WEBDAV_URL", "https://dav.mypikpak.com").strip().rstrip("/")
+                      w_user = os.environ.get("WEBDAV_USER", "").strip()
+                      w_pass = os.environ.get("WEBDAV_PASS", "")
+                      w_rel = "/".join(_up.quote(seg, safe="") for seg in f["remote_path"].lstrip("/").split("/"))
+                      w_url = f"{w_base}/{w_rel}"
+                      a_cmd = [
+                          "aria2c",
+                          f"--dir={dest_path.parent}",
+                          f"--out={dest_path.name}",
+                          "--continue=true",
+                          "--auto-file-renaming=false",
+                          "--allow-overwrite=true",
+                          "--max-connection-per-server=8",
+                          "--split=8",
+                          "--min-split-size=16M",
+                          "--max-tries=15",
+                          "--retry-wait=15",
+                          "--connect-timeout=30",
+                          "--timeout=60",
+                          "--summary-interval=10",
+                          "--console-log-level=warn",
+                      ]
+                      if w_user and w_pass:
+                          a_cmd.extend([f"--http-user={w_user}", f"--http-passwd={w_pass}"])
+                      a_cmd.append(w_url)
+                      res_a = None
+                      for attempt in range(1, 4):
+                          print(f"Downloading via aria2c (WebDAV) attempt {attempt}/3: {f['remote_path']}", flush=True)
+                          res_a = subprocess.run(a_cmd)
+                          if res_a.returncode == 0:
+                              break
+                          if attempt < 3:
+                              wait_s = 20 * attempt
+                              print(f"::warning::aria2c WebDAV failed (exit {res_a.returncode}); retrying in {wait_s}s...", flush=True)
+                              _time.sleep(wait_s)
+                      if res_a and res_a.returncode == 0:
+                          continue
+                      print(f"::warning::aria2c WebDAV failed for {f['remote_path']} (exit {res_a.returncode if res_a else -1}); falling back to rclone copyto...", flush=True)
+                      res = subprocess.run([
+                          "rclone", "copyto",
+                          f"pikpak:{f['remote_path']}",
+                          str(dest_path),
+                          *common_flags,
+                      ], env=rclone_env)
+                      if res.returncode != 0:
+                          print(f"::warning::rclone copyto fallback also failed for {f['remote_path']} (exit {res.returncode}); skipping.", flush=True)
+                      continue
                   res = subprocess.run([
                       "rclone", "copyto",
                       f"pikpak:{f['remote_path']}",
@@ -1116,37 +1166,6 @@ jobs:
                       if AUTH_TYPE == "free_webdav":
                           print(f"::warning::rclone copyto failed for {f['remote_path']} (exit {res.returncode}); falling back to fresh-link resumable aria2c...", flush=True)
                           download_free_batch([f])
-                      elif AUTH_TYPE == "webdav":
-                          import urllib.parse as _up
-                          w_base = os.environ.get("WEBDAV_URL", "https://dav.mypikpak.com").strip().rstrip("/")
-                          w_user = os.environ.get("WEBDAV_USER", "").strip()
-                          w_pass = os.environ.get("WEBDAV_PASS", "")
-                          w_rel = "/".join(_up.quote(seg, safe="") for seg in f["remote_path"].lstrip("/").split("/"))
-                          w_url = f"{w_base}/{w_rel}"
-                          print(f"::warning::rclone copyto failed for {f['remote_path']} (exit {res.returncode}); falling back to resumable aria2c (WebDAV)...", flush=True)
-                          a_cmd = [
-                              "aria2c",
-                              f"--dir={dest_path.parent}",
-                              f"--out={dest_path.name}",
-                              "--continue=true",
-                              "--auto-file-renaming=false",
-                              "--allow-overwrite=true",
-                              "--max-connection-per-server=8",
-                              "--split=8",
-                              "--min-split-size=16M",
-                              "--max-tries=5",
-                              "--retry-wait=5",
-                              "--connect-timeout=30",
-                              "--timeout=60",
-                              "--summary-interval=10",
-                              "--console-log-level=warn",
-                          ]
-                          if w_user and w_pass:
-                              a_cmd.extend([f"--http-user={w_user}", f"--http-passwd={w_pass}"])
-                          a_cmd.append(w_url)
-                          res_a = subprocess.run(a_cmd)
-                          if res_a.returncode != 0:
-                              print(f"::warning::aria2c WebDAV fallback failed for {f['remote_path']} (exit {res_a.returncode}); skipping.", flush=True)
                       else:
                           print(f"::warning::rclone copyto failed for {f['remote_path']} (exit {res.returncode}); skipping.")
 
