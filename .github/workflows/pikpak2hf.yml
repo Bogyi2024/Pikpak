@@ -1068,7 +1068,7 @@ jobs:
                       "--multi-thread-streams=16",
                       "--multi-thread-chunk-size=8M",
                       "--multi-thread-cutoff=8M",
-                      "--buffer-size=64M",
+                      "--buffer-size=128M",
                       "--inplace",
                       "--retries=2",
                       "--low-level-retries=5",
