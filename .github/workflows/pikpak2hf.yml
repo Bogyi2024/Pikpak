@@ -817,7 +817,7 @@ jobs:
                   if AUTH_TYPE == "pat":
                       ok = pat_api("batchDelete", [f["file_id"]])
                   else:
-                      flags = ["--pikpak-use-trash=false"] if AUTH_TYPE == "free_webdav" else []
+                      flags = ["--pikpak-use-trash=false"]  # always permanent delete to prevent orphaned ghost quota
                       ok = rclone_ok("deletefile", f"pikpak:{f['remote_path']}", *flags)
                   if ok:
                       pending.pop(f["rel_path"], None)
@@ -825,6 +825,41 @@ jobs:
                   else:
                       print(f"::warning::Delete failed: {f['rel_path']}", flush=True)
               save_ledger()
+              if AUTH_TYPE == "pat":
+                  purge_orphaned_trash_pat()
+
+          def purge_orphaned_trash_pat():
+              """Prevent ghost quota: purge any trashed/orphaned records visible via parent_id=*."""
+              tok = os.environ.get("PIKPAK_PAT", "").strip()
+              if not tok:
+                  return
+              import urllib.request as _ureq, urllib.parse as _uparse
+              hdrs = {"Authorization": f"Bearer {tok}", "Content-Type": "application/json", "Accept": "application/json"}
+              try:
+                  trashed_ids = []
+                  page_tok = ""
+                  for _ in range(50):
+                      u = "https://api-drive.mypikpak.com/drive/v1/files?limit=100&parent_id=*" + (f"&page_token={_uparse.quote(page_tok)}" if page_tok else "")
+                      with _ureq.urlopen(_ureq.Request(u, headers=hdrs, method="GET"), timeout=20) as r:
+                          data = json.loads(r.read().decode("utf-8") or "{}")
+                      for it in data.get("files", []):
+                          if it.get("trashed") and it.get("id"):
+                              trashed_ids.append(it["id"])
+                      page_tok = str(data.get("next_page_token") or "").strip()
+                      if not page_tok:
+                          break
+                  if trashed_ids:
+                      for i in range(0, len(trashed_ids), 50):
+                          pat_api("batchDelete", trashed_ids[i:i + 50])
+                      req_e = _ureq.Request(
+                          "https://api-drive.mypikpak.com/drive/v1/files/trash:empty",
+                          data=b"{}", headers=hdrs, method="PATCH"
+                      )
+                      with _ureq.urlopen(req_e, timeout=20):
+                          pass
+                      print(f"Purged {len(trashed_ids)} orphaned/trashed record(s) and flushed trash.", flush=True)
+              except Exception as _exc:
+                  print(f"::warning::Orphan trash check skipped: {_exc}", flush=True)
 
           def get_resume_key(f):
               rel = f.get("rel_path") or f.get("file_id") or ""
